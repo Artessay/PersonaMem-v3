@@ -48,6 +48,7 @@ from evaluation.inference_utils import SnapshotCache
 from evaluation.run_eval_dispatch import DispatchContext, dispatch_single
 from evaluation.task_registry import QUERIES_CSV_VERSION
 from evaluation.prompts import DEFAULT_MEMORY_TOKEN_CAP
+from llm_config import resolve_max_output_tokens
 
 try:
     from tqdm import tqdm
@@ -136,6 +137,12 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--claude_model", default=os.getenv("EVAL_CLAUDE_MODEL", "sonnet"),
                    help="Claude Code subagent model (haiku/sonnet/opus)")
     p.add_argument("--judge_model", default=os.getenv("EVAL_JUDGE_MODEL", "gpt-5.5"))
+    p.add_argument("--max_output_tokens", type=int, default=None,
+                   help="Direct LLM answer completion budget "
+                        "(LLM_MAX_OUTPUT_TOKENS or 32768); 0 uses the provider default")
+    p.add_argument("--judge_max_output_tokens", type=int, default=None,
+                   help="Judge completion budget (defaults to --max_output_tokens); "
+                        "0 uses the provider default")
     p.add_argument("--rate_limit", type=int, default=50)
     # Phase I.1: judge is ON by default — chatbot tasks need pr_held_out_score
     # which is judge-based; without it, chatbot_personalized_response
@@ -169,8 +176,12 @@ def _parse_args() -> argparse.Namespace:
                    help="OpenAI-compatible llm_memory builder request timeout in seconds "
                         "(default 300; hard deadline adds 20 seconds)")
     p.add_argument("--memory_builder_max_retries", type=int, default=3,
-                   help="Additional llm_memory builder retries for timeout/connection/5xx "
+                   help="Additional llm_memory builder retries for empty/truncated responses or timeout/connection/5xx "
                         "errors (default 3; rate limits retain the shared 8-attempt cap)")
+    p.add_argument("--memory_builder_max_output_tokens", type=int, default=None,
+                   help="OpenAI-compatible llm_memory builder completion budget, including "
+                        "reasoning plus final memory (defaults to --max_output_tokens); "
+                        "0 uses the provider default; separate from memory_token_cap")
     p.add_argument("--limit", type=int, default=None,
                    help="Cap total query rows (for quick smoke tests)")
     p.add_argument("--task", default=None,
@@ -226,6 +237,15 @@ def _parse_args() -> argparse.Namespace:
         p.error("--memory_builder_timeout must be finite and positive")
     if args.memory_builder_max_retries < 0:
         p.error("--memory_builder_max_retries must be non-negative")
+    try:
+        args.max_output_tokens = resolve_max_output_tokens(args.max_output_tokens)
+        args.judge_max_output_tokens = resolve_max_output_tokens(
+            args.max_output_tokens if args.judge_max_output_tokens is None else args.judge_max_output_tokens)
+        args.memory_builder_max_output_tokens = resolve_max_output_tokens(
+            args.max_output_tokens if args.memory_builder_max_output_tokens is None
+            else args.memory_builder_max_output_tokens)
+    except ValueError as exc:
+        p.error(str(exc))
     # Canonical public names -> internal mode identifiers (results layouts,
     # dispatch checks, and the matrix driver all use the internal names).
     args.mode = {"claude_code": "agent_tools", "codex": "codex_agent"}.get(args.mode, args.mode)
@@ -239,13 +259,15 @@ def _build_llm_clients(args: argparse.Namespace):
     else:
         from query_llm import QueryLLM
         baseline = QueryLLM(
-            {"models": {"llm_model": args.model}}, rate_limit_per_min=args.rate_limit,
+            {"models": {"llm_model": args.model}, "max_output_tokens": args.max_output_tokens},
+            rate_limit_per_min=args.rate_limit,
         )
     judge = None
     if args.enable_llm_judge and not args.dry_run:
         from query_llm import QueryLLM
         judge = QueryLLM(
-            {"models": {"llm_model": args.judge_model}}, rate_limit_per_min=args.rate_limit,
+            {"models": {"llm_model": args.judge_model}, "max_output_tokens": args.judge_max_output_tokens},
+            rate_limit_per_min=args.rate_limit,
         )
     return baseline, judge
 
@@ -585,14 +607,16 @@ def _run_one_in_worker(payload: dict) -> dict:
     if payload["enable_llm_judge"]:
         from query_llm import QueryLLM
         judge = QueryLLM(
-            {"models": {"llm_model": payload["judge_model_name"]}},
+            {"models": {"llm_model": payload["judge_model_name"]},
+             "max_output_tokens": payload.get("judge_max_output_tokens")},
             rate_limit_per_min=payload["per_worker_rate_limit"],
         )
     baseline = None
     if payload["mode"] in ("llm_longctx", "llm_memory", "mem0") and not payload["dry_run"]:
         from query_llm import QueryLLM
         baseline = QueryLLM(
-            {"models": {"llm_model": payload["model_name"]}},
+            {"models": {"llm_model": payload["model_name"]},
+             "max_output_tokens": payload.get("max_output_tokens")},
             rate_limit_per_min=payload["per_worker_rate_limit"],
         )
 
@@ -682,6 +706,8 @@ def _build_payload(row: dict, args: argparse.Namespace, run_dir: Path,
         "claude_model": args.claude_model,
         "agent_cli_model": args.model if args.mode == "codex_agent" else args.claude_model,
         "judge_model_name": args.judge_model,
+        "max_output_tokens": args.max_output_tokens,
+        "judge_max_output_tokens": args.judge_max_output_tokens,
         "enable_llm_judge": args.enable_llm_judge,
         "context_budget": args.context_budget,
         "dry_run": args.dry_run,
@@ -965,7 +991,10 @@ def main() -> int:
         builder_client = QueryLLM(
             {"models": {"llm_model": _builder_model},
              "request_timeout_s": args.memory_builder_timeout,
-             "max_timeout_retries": args.memory_builder_max_retries},
+             "max_timeout_retries": args.memory_builder_max_retries,
+             "max_output_tokens": args.memory_builder_max_output_tokens,
+             "require_content": True,
+             "response_diagnostics_path": str(run_dir / "memory_builder_responses.jsonl")},
             rate_limit_per_min=args.rate_limit,
         )
         mem_cfg = default_memory_config()
@@ -1001,6 +1030,7 @@ def main() -> int:
         print(f"[run_eval] {args.mode} mode: building memory ledger over {len(boundaries)} "
               f"DAY boundaries (builder={mem_cfg['builder_model']}, "
               f"cap={mem_cfg['token_cap']}, timeout={args.memory_builder_timeout:g}s, "
+              f"max_output_tokens={args.memory_builder_max_output_tokens}, "
               f"transient_retries={args.memory_builder_max_retries}, "
               f"cached={len(existing or {})})...", flush=True)
         try:

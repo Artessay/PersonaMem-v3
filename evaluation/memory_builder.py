@@ -217,6 +217,10 @@ def update_step(
     resp = llm_client.query_llm(prompt, temperature=temperature) or ""
     if not resp.strip():
         raise ValueError("memory builder returned an empty response")
+    tagged_memory = re.search(r"<memory>(.*?)</memory>", resp, re.S)
+    if not ((tagged_memory and tagged_memory.group(1).strip())
+            or (tagged_memory is None and "<memory>" not in resp and "# USER MEMORY" in resp)):
+        raise ValueError("memory builder response did not contain a complete, non-empty memory document")
     new_m, new_s = _parse_memory_summary(resp, memory, summary)
     new_m = consolidate_evict(new_m, token_cap, model=model)
     return new_m, new_s, count_tokens(prompt, model), count_tokens(resp, model)

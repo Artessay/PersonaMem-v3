@@ -1,5 +1,6 @@
 from openai import OpenAI, AzureOpenAI, APIConnectionError
 from data_preparation import utils
+from llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 import os
 import re
 from dotenv import load_dotenv
@@ -12,6 +13,14 @@ import base64
 import threading
 from collections import defaultdict
 from dotenv import load_dotenv
+
+
+class LLMResponseError(ValueError):
+    """An HTTP-success response had no usable final answer."""
+
+    def __init__(self, message, *, retryable=True):
+        super().__init__(message)
+        self.retryable = retryable
 
 
 # Import Gemini-related libraries (new unified google-genai SDK; the old
@@ -36,9 +45,13 @@ except ImportError:
 class QueryLLM:
     def __init__(self, args, rate_limit_per_min=50):
         self.args = args
+        load_dotenv(override=True)
         self.request_timeout_s = float(args.get("request_timeout_s", 180.0))
         self.request_deadline_s = self.request_timeout_s + 20.0
         self.max_timeout_retries = int(args.get("max_timeout_retries", 1))
+        self.max_output_tokens = resolve_max_output_tokens(args.get("max_output_tokens"))
+        self.require_content = bool(args.get("require_content", False))
+        self.response_diagnostics_path = args.get("response_diagnostics_path")
         if not math.isfinite(self.request_timeout_s) or self.request_timeout_s <= 0:
             raise ValueError("request_timeout_s must be finite and positive")
         if self.max_timeout_retries < 0:
@@ -64,7 +77,6 @@ class QueryLLM:
             "errors": 0,
         }
 
-        load_dotenv(override=True)
         self._setup_client()
 
         # Batch mode (Gemini only). The Gemini Batch API runs many prompts as
@@ -92,6 +104,103 @@ class QueryLLM:
         """Return a snapshot of accumulated usage. Call after run completes."""
         with self._usage_lock:
             return dict(self._usage_totals)
+
+
+    @staticmethod
+    def _openai_content(response):
+        """Return final-answer text only, never the separate reasoning field."""
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            return None
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None)
+        if isinstance(content, str) or content is None:
+            return content
+        if isinstance(content, list):
+            return "".join(
+                part["text"] for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+                and isinstance(part.get("text"), str)
+            )
+        return None
+
+    def _inspect_openai_response(self, response, kwargs, elapsed_s):
+        """Record usage and safe metadata, including failed final-answer attempts.
+
+        Do not persist prompts, final answers, reasoning text, or credentials.
+        Astra reports reasoning_tokens at usage top level, unlike OpenAI's
+        nested completion_tokens_details.reasoning_tokens.
+        """
+        usage = getattr(response, "usage", None)
+        cached_details = getattr(usage, "prompt_tokens_details", None)
+        cached = getattr(cached_details, "cached_tokens", 0) or 0
+        if usage is not None:
+            if cached:
+                print(f"  OpenAI cache hit: cached={cached}, "
+                      f"total_prompt={getattr(usage, 'prompt_tokens', 0)}")
+            self._record_usage(
+                input_tokens=getattr(usage, "prompt_tokens", 0) or 0,
+                output_tokens=getattr(usage, "completion_tokens", 0) or 0,
+                cached_input_tokens=cached,
+            )
+        choices = getattr(response, "choices", None) or []
+        choice = choices[0] if choices else None
+        message = getattr(choice, "message", None)
+        content = self._openai_content(response)
+        reasoning = getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)
+        token_details = getattr(usage, "completion_tokens_details", None)
+        reasoning_tokens = getattr(token_details, "reasoning_tokens", None)
+        if reasoning_tokens is None:
+            reasoning_tokens = getattr(usage, "reasoning_tokens", None)
+        if hasattr(message, "model_dump"):
+            message_fields = sorted(message.model_dump())
+        else:
+            message_fields = sorted(vars(message)) if hasattr(message, "__dict__") else []
+        details = {
+            "request_model": kwargs.get("model"),
+            "response_model": getattr(response, "model", None),
+            "response_id": getattr(response, "id", None),
+            "elapsed_s": round(elapsed_s, 2),
+            "max_tokens": kwargs.get("max_tokens"),
+            "max_completion_tokens": kwargs.get("max_completion_tokens"),
+            "choice_count": len(choices),
+            "finish_reason": getattr(choice, "finish_reason", None),
+            "content_chars": len(content or ""),
+            "reasoning_chars": len(reasoning) if isinstance(reasoning, str) else 0,
+            "prompt_tokens": getattr(usage, "prompt_tokens", None),
+            "completion_tokens": getattr(usage, "completion_tokens", None),
+            "reasoning_tokens": reasoning_tokens,
+            "cached_input_tokens": cached,
+            "refusal_present": bool(getattr(message, "refusal", None)),
+            "tool_calls_present": bool(getattr(message, "tool_calls", None)),
+            "message_fields": message_fields,
+        }
+        if self.response_diagnostics_path:
+            try:
+                with open(self.response_diagnostics_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(details, ensure_ascii=True) + "\n")
+            except OSError:
+                print("[QueryLLM] Warning: could not write response diagnostics", flush=True)
+        return content, details
+
+    @staticmethod
+    def _validate_openai_content(content, details):
+        reason = details["finish_reason"]
+        if details["refusal_present"] or reason == "content_filter":
+            problem = "memory builder response was refused or filtered"
+            retryable = False
+        elif not content or not content.strip():
+            problem = "memory builder returned an empty response"
+            retryable = True
+        elif reason == "length":
+            problem = "memory builder response was truncated by the output token limit"
+            retryable = True
+        else:
+            return
+        raise LLMResponseError(
+            f"{problem}; response_metadata={json.dumps(details, ensure_ascii=True)}",
+            retryable=retryable,
+        )
 
 
     def _setup_client(self):
@@ -126,6 +235,9 @@ class QueryLLM:
                 raise ValueError("ANTHROPIC_API_KEY or CLAUDE_API_KEY environment variable not set")
             
             print(f"Using Anthropic Claude configuration for model: {model_name}")
+            if not self.max_output_tokens:
+                print(f"Claude requires max_tokens; using {DEFAULT_LLM_MAX_OUTPUT_TOKENS} "
+                      "instead of the unlimited setting")
             self.client = anthropic.Anthropic(api_key=claude_api_key)
             self.model = model_name
             self.is_gemini = False
@@ -308,9 +420,12 @@ class QueryLLM:
         if not prompts:
             return []
 
-        cfg = None
+        cfg_kwargs = {}
         if temperature is not None:
-            cfg = genai_types.GenerateContentConfig(temperature=temperature)
+            cfg_kwargs["temperature"] = temperature
+        if self.max_output_tokens:
+            cfg_kwargs["max_output_tokens"] = self.max_output_tokens
+        cfg = genai_types.GenerateContentConfig(**cfg_kwargs) if cfg_kwargs else None
         src = [
             genai_types.InlinedRequest(
                 contents=p,
@@ -430,6 +545,11 @@ class QueryLLM:
         row, honor the server's "retry in Ns" hint (or exponential backoff) and
         retry. Non-rate-limit errors re-raise immediately."""
         import time as _t, re as _re
+        if self.max_output_tokens:
+            if config is None:
+                config = genai_types.GenerateContentConfig(max_output_tokens=self.max_output_tokens)
+            else:
+                config = config.model_copy(update={"max_output_tokens": self.max_output_tokens})
         for attempt in range(max_retries):
             try:
                 kw = {"model": self.model, "contents": contents}
@@ -478,8 +598,9 @@ class QueryLLM:
             raise val
         return val
 
-    def _openai_create_with_retry(self, openai_kwargs, max_retries=8, max_timeout_retries=None):
-        """Bounded retries for rate limits, timeouts, connections and HTTP 5xx.
+    def _openai_create_with_retry(self, openai_kwargs, max_retries=8, max_timeout_retries=None,
+                                  *, require_content=False):
+        """Bounded retries for rate limits, transport errors and invalid responses.
 
         `max_retries` is the total attempt limit; `max_timeout_retries` bounds
         additional transient-error attempts independently of rate-limit retries.
@@ -494,8 +615,13 @@ class QueryLLM:
         for attempt in range(max_retries):
             started = _t.monotonic()
             try:
-                return self._create_with_deadline(
+                response = self._create_with_deadline(
                     openai_kwargs, deadline_s=self.request_deadline_s)
+                content, details = self._inspect_openai_response(
+                    response, openai_kwargs, _t.monotonic() - started)
+                if require_content:
+                    self._validate_openai_content(content, details)
+                return response
             except Exception as e:
                 msg = str(e)
                 low = msg.lower()
@@ -503,14 +629,17 @@ class QueryLLM:
                     raise
                 # Deployment rejects a non-default temperature → drop it and retry
                 # once (does not consume a backoff sleep).
-                if "temperature" in low and "temperature" in openai_kwargs:
+                if not isinstance(e, LLMResponseError) and "temperature" in low and "temperature" in openai_kwargs:
                     openai_kwargs.pop("temperature", None)
                     continue
                 status = getattr(e, "status_code", None)
-                is_rl = (status == 429 or "429" in msg or "too many requests" in low
-                         or "rate limit" in low or "rate_limit" in low)
+                is_rl = not isinstance(e, LLMResponseError) and (
+                    status == 429 or "429" in msg or "too many requests" in low
+                    or "rate limit" in low or "rate_limit" in low)
                 etype = type(e).__name__
-                is_transient = (isinstance(e, (APIConnectionError, TimeoutError))
+                if isinstance(e, LLMResponseError) and not e.retryable:
+                    raise
+                is_transient = (isinstance(e, (APIConnectionError, TimeoutError, LLMResponseError))
                                 or status == 408
                                 or (isinstance(status, int) and 500 <= status < 600)
                                 or "timeout" in low or "timed out" in low
@@ -528,6 +657,8 @@ class QueryLLM:
                           f"{timeout_retries}/{max_timeout_retries} in {delay}s "
                           f"(request_timeout={self.request_timeout_s:g}s, "
                           f"hard_deadline={self.request_deadline_s:g}s)", flush=True)
+                    if isinstance(e, LLMResponseError):
+                        print(f"[QueryLLM] {e}", flush=True)
                     _t.sleep(delay)
                     continue
                 if not is_rl or attempt == max_retries - 1:
@@ -722,7 +853,7 @@ class QueryLLM:
 
                 _claude_kwargs = {
                     "model": self.model,
-                    "max_tokens": 4096,
+                    "max_tokens": self.max_output_tokens or DEFAULT_LLM_MAX_OUTPUT_TOKENS,
                     "messages": claude_messages,
                 }
                 if temperature is not None:
@@ -762,36 +893,26 @@ class QueryLLM:
             }
             if temperature is not None:
                 _openai_kwargs["temperature"] = temperature
+            if self.max_output_tokens:
+                # Reasoning GPT deployments use the newer parameter; Qwen and
+                # DeepSeek OpenAI-compatible endpoints accept max_tokens.
+                model_name = self.args["models"]["llm_model"]
+                parameter = ("max_completion_tokens" if re.match(r"^(gpt-5|o[134](?:-|$))", model_name, re.I)
+                             else "max_tokens")
+                _openai_kwargs[parameter] = self.max_output_tokens
             # 429/rate-limit backoff + temperature-unsupported fallback are both
             # handled inside the helper (newer deployments like gpt-5.5 reject a
             # non-default temperature; deterministic callers pass 0.0). Without
             # this the call would 429 or 400 and the caller silently lost its
             # result — scored 0 by the aggregator.
-            response = self._openai_create_with_retry(_openai_kwargs)
+            response = self._openai_create_with_retry(_openai_kwargs, require_content=self.require_content)
 
             # Extract content
             try:
-                content = response.choices[0].message.content
+                content = self._openai_content(response)
             except Exception as e:
                 print(utils.Colors.WARNING + f'Error getting response: {e}' + utils.Colors.ENDC)
                 content = None
-
-            # Log OpenAI/Azure OpenAI prompt-cache hits when available and
-            # accumulate usage for run-total reporting.
-            try:
-                usage = response.usage
-                details = getattr(usage, 'prompt_tokens_details', None)
-                cached = getattr(details, 'cached_tokens', 0) if details is not None else 0
-                if cached:
-                    print(f"  OpenAI cache hit: cached={cached}, total_prompt={usage.prompt_tokens}")
-                self._record_usage(
-                    input_tokens=getattr(usage, 'prompt_tokens', 0) or 0,
-                    output_tokens=getattr(usage, 'completion_tokens', 0) or 0,
-                    cached_input_tokens=cached,
-                )
-            except Exception:
-                with self._usage_lock:
-                    self._usage_totals["errors"] += 1
 
         if use_history:
             if isinstance(prompt, list):

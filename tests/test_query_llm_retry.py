@@ -4,6 +4,7 @@ Run: python -m unittest discover -s tests -p test_query_llm_retry.py -v
 """
 
 import io
+import json
 import os
 import sys
 import tempfile
@@ -17,12 +18,19 @@ from unittest.mock import Mock, call, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from openai import APITimeoutError, APIConnectionError, InternalServerError
-from query_llm import QueryLLM
+from openai.types.chat import ChatCompletion
+from query_llm import LLMResponseError, QueryLLM
+from llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 from evaluation import run_eval
 from evaluation.memory_builder import MemoryBuildError, MemoryLedger
 
 
 class QueryLLMRetryTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": str(DEFAULT_LLM_MAX_OUTPUT_TOKENS)})
+        env.start()
+        self.addCleanup(env.stop)
+
     def _client(self, **settings):
         with patch.object(QueryLLM, "_setup_client"), patch("query_llm.load_dotenv"):
             client = QueryLLM({"models": {"llm_model": "fake-model"}, **settings})
@@ -34,6 +42,139 @@ class QueryLLMRetryTests(unittest.TestCase):
         self.assertEqual(client.request_timeout_s, 180)
         self.assertEqual(client.request_deadline_s, 200)
         self.assertEqual(client.max_timeout_retries, 1)
+        self.assertEqual(client.max_output_tokens, 32768)
+        self.assertFalse(client.require_content)
+
+    @staticmethod
+    def _response(content="<memory>final profile</memory><summary>summary</summary>", *,
+                  finish_reason="stop", refusal=None, reasoning="private reasoning sentinel"):
+        return ChatCompletion.model_validate({
+            "id": "offline-response", "model": "fake-model", "object": "chat.completion", "created": 0,
+            "choices": [{"index": 0, "finish_reason": finish_reason,
+                         "message": {"role": "assistant", "content": content,
+                                     "reasoning_content": reasoning, "refusal": refusal}}],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 32, "total_tokens": 132,
+                      "reasoning_tokens": 32, "prompt_tokens_details": {"cached_tokens": 50}},
+        })
+
+    def test_empty_reasoning_only_response_is_retried_and_counted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "responses.jsonl"
+            client = self._client(require_content=True, max_output_tokens=16384,
+                                  response_diagnostics_path=str(path))
+            client.is_gemini = client.is_claude = False
+            empty = self._response(content="", finish_reason="length")
+            good = self._response()
+            with patch.object(client, "_create_with_deadline", side_effect=[empty, good]) as create, \
+                    patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()) as log:
+                result = client.query_llm("private prompt sentinel", temperature=0)
+            self.assertEqual(result, good.choices[0].message.content)
+            self.assertEqual(create.call_count, 2)
+            self.assertEqual(create.call_args.args[0]["max_tokens"], 16384)
+            sleep.assert_called_once_with(2)
+            details = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(details[0]["content_chars"], 0)
+            self.assertEqual(details[0]["finish_reason"], "length")
+            self.assertEqual(details[0]["reasoning_tokens"], 32)
+            self.assertGreater(details[0]["reasoning_chars"], 0)
+            self.assertEqual(details[0]["max_tokens"], 16384)
+            self.assertNotIn("private reasoning sentinel", path.read_text() + log.getvalue())
+            self.assertNotIn("private prompt sentinel", path.read_text() + log.getvalue())
+            self.assertNotIn("final profile", path.read_text() + log.getvalue())
+            usage = client.get_usage_totals()
+            self.assertEqual(usage["calls"], 2)
+            self.assertEqual(usage["input_tokens"], 200)
+            self.assertEqual(usage["output_tokens"], 64)
+            self.assertEqual(usage["cached_input_tokens"], 100)
+
+    def test_empty_budget_exhaustion_has_useful_metadata(self):
+        client = self._client(max_timeout_retries=1)
+        with patch.object(client, "_create_with_deadline", return_value=self._response(content="", finish_reason="length")) as create, \
+                patch("query_llm.time.sleep"), redirect_stdout(io.StringIO()):
+            with self.assertRaises(LLMResponseError) as exc:
+                client._openai_create_with_retry({"max_tokens": 32}, require_content=True)
+        self.assertEqual(create.call_count, 2)
+        self.assertIn('"finish_reason": "length"', str(exc.exception))
+        self.assertIn('"reasoning_tokens": 32', str(exc.exception))
+        self.assertNotIn("private reasoning sentinel", str(exc.exception))
+
+    def test_empty_stop_and_missing_choices_retry_without_reasoning_fallback(self):
+        missing = self._response().model_copy(update={"choices": []})
+        for response in (self._response(content=None), missing):
+            client = self._client(max_timeout_retries=0)
+            with self.subTest(response=response), patch.object(client, "_create_with_deadline", return_value=response), \
+                    redirect_stdout(io.StringIO()), self.assertRaises(LLMResponseError):
+                client._openai_create_with_retry({}, require_content=True)
+
+    def test_truncated_nonempty_final_memory_is_not_accepted(self):
+        client = self._client(max_timeout_retries=0)
+        with patch.object(client, "_create_with_deadline", return_value=self._response(finish_reason="length")), \
+                redirect_stdout(io.StringIO()), self.assertRaisesRegex(LLMResponseError, "truncated"):
+            client._openai_create_with_retry({}, require_content=True)
+
+    def test_filtered_and_refused_outputs_are_not_retried(self):
+        responses = [self._response(content=None, finish_reason="content_filter"),
+                     self._response(content=None, refusal="private refusal sentinel")]
+        for response in responses:
+            client = self._client(max_timeout_retries=3)
+            with self.subTest(response=response), patch.object(client, "_create_with_deadline", return_value=response) as create, \
+                    patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()):
+                with self.assertRaises(LLMResponseError) as exc:
+                    client._openai_create_with_retry({}, require_content=True)
+            create.assert_called_once()
+            sleep.assert_not_called()
+            self.assertFalse(exc.exception.retryable)
+            self.assertNotIn("private refusal sentinel", str(exc.exception))
+
+    def test_legitimate_empty_answer_remains_allowed_outside_memory_builder(self):
+        client = self._client(max_output_tokens=0)
+        client.is_gemini = client.is_claude = False
+        with patch.object(client, "_create_with_deadline", return_value=self._response(content="")) as create, \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(client.query_llm("stay silent"), "")
+        create.assert_called_once()
+        self.assertNotIn("max_tokens", create.call_args.args[0])
+        self.assertNotIn("max_completion_tokens", create.call_args.args[0])
+        self.assertEqual(client.get_usage_totals()["calls"], 1)
+
+    def test_gpt_reasoning_budget_uses_max_completion_tokens(self):
+        client = self._client(max_output_tokens=16384)
+        client.args["models"]["llm_model"] = "gpt-5.5"
+        client.is_gemini = client.is_claude = False
+        with patch.object(client, "_create_with_deadline", return_value=self._response()) as create, \
+                redirect_stdout(io.StringIO()):
+            client.query_llm("offline prompt")
+        self.assertEqual(create.call_args.args[0]["max_completion_tokens"], 16384)
+        self.assertNotIn("max_tokens", create.call_args.args[0])
+
+    def test_nested_reasoning_usage_and_text_part_content(self):
+        client = self._client()
+        response = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(
+                content=[{"type": "text", "text": "final answer"}], reasoning_content="not an answer"))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=6,
+                                  completion_tokens_details=SimpleNamespace(reasoning_tokens=4)),
+        )
+        content, details = client._inspect_openai_response(response, {}, 1)
+        self.assertEqual(content, "final answer")
+        self.assertEqual(details["reasoning_tokens"], 4)
+
+    def test_metadata_containing_429_does_not_turn_empty_output_into_rate_limit(self):
+        client = self._client(max_timeout_retries=0)
+        response = self._response(content="").model_copy(update={"id": "response-429"})
+        with patch.object(client, "_create_with_deadline", return_value=response) as create, \
+                redirect_stdout(io.StringIO()), self.assertRaises(LLMResponseError):
+            client._openai_create_with_retry({}, require_content=True)
+        create.assert_called_once()
+
+    def test_diagnostics_write_failure_does_not_discard_final_answer(self):
+        client = self._client(response_diagnostics_path="/tmp/unused-test-diagnostics")
+        response = self._response()
+        with patch("builtins.open", side_effect=OSError("write failed")), \
+                patch.object(client, "_create_with_deadline", return_value=response), \
+                redirect_stdout(io.StringIO()) as log:
+            self.assertIs(client._openai_create_with_retry({}, require_content=True), response)
+        self.assertIn("could not write response diagnostics", log.getvalue())
 
     def test_custom_timeout_reaches_openai_and_azure_clients(self):
         for azure in (False, True):
@@ -54,7 +195,8 @@ class QueryLLMRetryTests(unittest.TestCase):
     def test_sdk_timeout_retries_three_times_and_then_succeeds(self):
         client = self._client(request_timeout_s=300, max_timeout_retries=3)
         response = object()
-        error = APITimeoutError(request=Mock())
+        request = SimpleNamespace(headers={}, method="POST", url="https://example.invalid")
+        error = APITimeoutError(request=request)
         with patch.object(client, "_create_with_deadline", side_effect=[error] * 3 + [response]) as create, \
                 patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()) as log:
             self.assertIs(client._openai_create_with_retry({"model": client.model}), response)
@@ -74,8 +216,10 @@ class QueryLLMRetryTests(unittest.TestCase):
 
     def test_connection_and_server_errors_are_retried(self):
         client = self._client(max_timeout_retries=2)
-        errors = [APIConnectionError(request=Mock()),
-                  InternalServerError("unavailable", response=Mock(status_code=503), body=None)]
+        request = SimpleNamespace(headers={}, method="POST", url="https://example.invalid")
+        errors = [APIConnectionError(request=request),
+                  InternalServerError("unavailable", response=SimpleNamespace(
+                      status_code=503, headers={}, request=request, history=[], next_request=None), body=None)]
         response = object()
         with patch.object(client, "_create_with_deadline", side_effect=errors + [response]), \
                 patch("query_llm.time.sleep"), redirect_stdout(io.StringIO()):
@@ -150,13 +294,106 @@ class QueryLLMRetryTests(unittest.TestCase):
                 self._client(request_timeout_s=timeout)
         with self.assertRaises(ValueError):
             self._client(max_timeout_retries=-1)
+        with self.assertRaises(ValueError):
+            self._client(max_output_tokens=-1)
+
+    def test_default_answer_budget_is_sent_to_qwen(self):
+        client = self._client()
+        client.is_gemini = client.is_claude = False
+        with patch.object(client, "_create_with_deadline", return_value=self._response()) as create, \
+                redirect_stdout(io.StringIO()):
+            client.query_llm("offline question")
+        self.assertEqual(create.call_args.args[0]["max_tokens"], 32768)
+
+    def test_environment_budget_and_explicit_override(self):
+        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "16384"}):
+            self.assertEqual(self._client().max_output_tokens, 16384)
+            self.assertEqual(self._client(max_output_tokens=32768).max_output_tokens, 32768)
+            self.assertEqual(self._client(max_output_tokens=0).max_output_tokens, 0)
+
+    def test_dotenv_is_loaded_before_resolving_completion_budget(self):
+        def load_env(**kwargs):
+            os.environ["LLM_MAX_OUTPUT_TOKENS"] = "16384"
+
+        with patch.object(QueryLLM, "_setup_client"), patch("query_llm.load_dotenv", side_effect=load_env):
+            client = QueryLLM({"models": {"llm_model": "fake-model"}})
+        self.assertEqual(client.max_output_tokens, 16384)
+
+    def test_claude_no_longer_has_a_4096_token_default(self):
+        for budget, expected in ((32768, 32768), (16384, 16384), (0, 32768)):
+            client = self._client(max_output_tokens=budget)
+            client.is_gemini, client.is_claude = False, True
+            client.client = Mock()
+            client.client.messages.create.return_value = SimpleNamespace(
+                content=[SimpleNamespace(text="answer")],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=2),
+            )
+            with self.subTest(budget=budget):
+                self.assertEqual(client.query_llm("question"), "answer")
+                self.assertEqual(client.client.messages.create.call_args.kwargs["max_tokens"], expected)
+
+    def test_gemini_sync_and_cached_config_receive_budget(self):
+        class Config(SimpleNamespace):
+            def model_copy(self, *, update):
+                return Config(**{**vars(self), **update})
+
+        types = SimpleNamespace(GenerateContentConfig=Config)
+        for budget in (32768, 0):
+            client = self._client(max_output_tokens=budget)
+            client.client = Mock()
+            for cached in (False, True):
+                config = Config(cached_content="offline-cache") if cached else None
+                with self.subTest(budget=budget, cached=cached), patch("query_llm.genai_types", types, create=True):
+                    client._gemini_generate_with_retry(contents=["offline"], config=config)
+                actual = client.client.models.generate_content.call_args.kwargs.get("config")
+                if budget:
+                    self.assertEqual(actual.max_output_tokens, budget)
+                else:
+                    self.assertFalse(hasattr(actual, "max_output_tokens"))
+                if cached:
+                    self.assertEqual(actual.cached_content, "offline-cache")
+                    self.assertFalse(hasattr(config, "max_output_tokens"), "caller config was mutated")
+
+    def test_gemini_batch_uses_same_completion_budget(self):
+        types = SimpleNamespace(GenerateContentConfig=SimpleNamespace, InlinedRequest=SimpleNamespace)
+        for budget in (32768, 0):
+            client = self._client(max_output_tokens=budget)
+            client.is_gemini = True
+            client.client = Mock()
+            client.client.batches.create.return_value = SimpleNamespace(
+                state=SimpleNamespace(name="JOB_STATE_SUCCEEDED"), name="offline-batch", dest=None,
+            )
+            with self.subTest(budget=budget), patch("query_llm.genai_types", types, create=True), \
+                    redirect_stdout(io.StringIO()):
+                self.assertEqual(client.query_llm_batch(["q1", "q2"], temperature=0), [None, None])
+            requests = client.client.batches.create.call_args.kwargs["src"]
+            self.assertEqual(requests[0].config.temperature, 0)
+            self.assertEqual(getattr(requests[0].config, "max_output_tokens", 0), budget)
+
+
+class OutputBudgetConfigTests(unittest.TestCase):
+    def test_defaults_overrides_and_zero(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(resolve_max_output_tokens(), 32768)
+        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "16384"}):
+            self.assertEqual(resolve_max_output_tokens(), 16384)
+            self.assertEqual(resolve_max_output_tokens(32768), 32768)
+            self.assertEqual(resolve_max_output_tokens(0), 0)
+
+    def test_invalid_budget_is_rejected(self):
+        for value in (-1, "invalid"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                resolve_max_output_tokens(value)
 
 
 class EvalMemoryBuilderTests(unittest.TestCase):
     def test_cli_rejects_invalid_builder_settings(self):
         invalid = [("--memory_builder_timeout", "0"),
                    ("--memory_builder_timeout", "nan"),
-                   ("--memory_builder_max_retries", "-1")]
+                   ("--memory_builder_max_retries", "-1"),
+                   ("--memory_builder_max_output_tokens", "-1"),
+                   ("--max_output_tokens", "-1"),
+                   ("--judge_max_output_tokens", "-1")]
         for flag, value in invalid:
             argv = ["run_eval.py", "--user_id", "synthU", "--run_dir", "/tmp/unused", flag, value]
             with self.subTest(flag=flag, value=value), patch.object(sys, "argv", argv), \
@@ -172,7 +409,8 @@ class EvalMemoryBuilderTests(unittest.TestCase):
         argv = ["run_eval.py", "--user_id", "synthU", "--mode", "llm_memory",
                 "--model", "fake-model", "--backend_dir", str(backend),
                 "--run_dir", str(run_dir), "--build_only", "--resume",
-                "--memory_builder_timeout", "600", "--memory_builder_max_retries", "4"]
+                "--memory_builder_timeout", "600", "--memory_builder_max_retries", "4",
+                "--memory_builder_max_output_tokens", "24576"]
         ledger = MemoryLedger(user_id="synthU", checkpoints={86400: "fake memory"})
         with patch.object(sys, "argv", argv), \
                 patch.object(run_eval, "_load_queries", return_value=[{"ts": "1000", "query_id": "q1"}]), \
@@ -187,6 +425,9 @@ class EvalMemoryBuilderTests(unittest.TestCase):
         settings = constructor.call_args.args[0]
         self.assertEqual(settings["request_timeout_s"], 600)
         self.assertEqual(settings["max_timeout_retries"], 4)
+        self.assertEqual(settings["max_output_tokens"], 24576)
+        self.assertTrue(settings["require_content"])
+        self.assertEqual(settings["response_diagnostics_path"], str(run_dir / "memory_builder_responses.jsonl"))
         self.assertEqual(build.call_args.kwargs["existing"], {})
         self.assertEqual(build.call_args.kwargs["existing_summaries"], {})
         self.assertFalse((run_dir / "results.csv").exists(), "answer phase unexpectedly started")
@@ -205,6 +446,38 @@ class EvalMemoryBuilderTests(unittest.TestCase):
         self.assertIn("memory build failed", stderr)
         self.assertIn("--resume", stderr)
         self.assertNotIn("Traceback", stderr)
+
+    def _args(self, *flags):
+        argv = ["run_eval.py", "--user_id", "synthU", "--run_dir", "/tmp/offline-eval",
+                "--mode", "llm_memory", *flags]
+        with patch.object(sys, "argv", argv):
+            return run_eval._parse_args()
+
+    def test_cli_defaults_and_per_role_override(self):
+        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "32768"}):
+            args = self._args()
+            self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                              args.memory_builder_max_output_tokens), (32768, 32768, 32768))
+            args = self._args("--max_output_tokens", "0")
+            self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                              args.memory_builder_max_output_tokens), (0, 0, 0))
+            args = self._args("--max_output_tokens", "16384", "--judge_max_output_tokens", "0",
+                              "--memory_builder_max_output_tokens", "32768")
+            self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                              args.memory_builder_max_output_tokens), (16384, 0, 32768))
+
+    def test_parent_and_parallel_workers_keep_role_budgets(self):
+        args = self._args("--max_output_tokens", "32768", "--judge_max_output_tokens", "0")
+        with patch("query_llm.QueryLLM") as constructor:
+            run_eval._build_llm_clients(args)
+        self.assertEqual([c.args[0]["max_output_tokens"] for c in constructor.call_args_list], [32768, 0])
+        row = {"query_id": "q1", "seq": "1", "task_type": "offline-task", "ts": "1000",
+               "instance_json": "{}"}
+        payload = run_eval._build_payload(row, args, Path("/tmp/offline-eval"), 1, {})
+        with patch.dict(os.environ), patch("query_llm.QueryLLM") as constructor, \
+                patch("evaluation.run_eval_dispatch.dispatch_single", return_value={"agent_response": "offline answer"}):
+            run_eval._run_one_in_worker(payload)
+        self.assertEqual([c.args[0]["max_output_tokens"] for c in constructor.call_args_list], [0, 32768])
 
 
 if __name__ == "__main__":

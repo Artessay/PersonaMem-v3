@@ -336,6 +336,24 @@ def test_empty_response_is_not_saved_as_completed_memory():
         print("  PASS empty_response_is_not_saved_as_completed_memory")
 
 
+def test_invalid_memory_response_is_not_checkpointed():
+    for response in ("unstructured answer", "<memory>unfinished", "<memory># USER MEMORY unfinished",
+                     "<memory> </memory><summary>only summary</summary>"):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+            base, run_dir = Path(d), Path(rd)
+            uid = _write_fixture(base)
+            fake = FakeLLM()
+            fake.query_llm = lambda *args, **kwargs: response
+            try:
+                build_checkpoints(BackendQuery(str(base)), uid, [135], fake,
+                                  algo=ALGO, run_dir=run_dir)
+                raise AssertionError("invalid memory response was treated as a completed update")
+            except MemoryBuildError as exc:
+                assert "complete, non-empty memory" in str(exc)
+            assert load_existing_checkpoints(run_dir, uid, ALGO) == {}
+    print("  PASS invalid_memory_response_is_not_checkpointed")
+
+
 def test_interrupted_checkpoint_write_preserves_last_valid_state():
     with tempfile.TemporaryDirectory() as rd:
         run_dir = Path(rd)

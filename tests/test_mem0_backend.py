@@ -66,11 +66,42 @@ class Mem0ConfigTests(unittest.TestCase):
         self.assertEqual(cfg["config"]["model"], "azure-model")
 
     def test_invalid_extraction_budget_is_rejected(self):
-        for value in ("0", "-1", "invalid"):
+        for value in ("-1", "invalid"):
             with self.subTest(value=value):
                 os.environ["MEM0_LLM_MAX_TOKENS"] = value
                 with self.assertRaises(ValueError):
                     _llm_config(_azure_env(), None)
+
+    def test_shared_budget_and_mem0_specific_override(self):
+        os.environ["LLM_MAX_OUTPUT_TOKENS"] = "32768"
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 32768)
+        os.environ["MEM0_LLM_MAX_TOKENS"] = "16384"
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 16384)
+        os.environ["MEM0_LLM_MAX_TOKENS"] = "0"
+        self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
+        del os.environ["MEM0_LLM_MAX_TOKENS"]
+        os.environ["LLM_MAX_OUTPUT_TOKENS"] = "0"
+        self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
+
+    def test_installed_mem0_llm_preserves_large_or_unset_completion_budget(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "MEM0_DIR": directory, "MEM0_TELEMETRY": "False",
+        }):
+            try:
+                from mem0.llms.openai import OpenAILLM
+            except ImportError:
+                self.skipTest("mem0ai is not installed")
+            for budget in ("32768", "0"):
+                os.environ["MEM0_LLM_MAX_TOKENS"] = budget
+                cfg = _llm_config(_azure_env(), None)["config"]
+                with self.subTest(budget=budget), patch("mem0.llms.openai.OpenAI") as client:
+                    create = client.return_value.chat.completions.create
+                    create.return_value = SimpleNamespace(choices=[SimpleNamespace(
+                        message=SimpleNamespace(content='{"memory": []}'))])
+                    llm = OpenAILLM(cfg)
+                    self.assertEqual(llm.generate_response(messages=[]), '{"memory": []}')
+                    expected = int(budget) or None
+                    self.assertEqual(create.call_args.kwargs.get("max_tokens"), expected)
 
     def test_installed_embedder_omits_dimensions_for_single_and_batch_requests(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
