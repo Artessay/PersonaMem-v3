@@ -920,7 +920,8 @@ def main() -> int:
         else:
             print(f"[run_eval] mem0 mode: building real-mem0 store up to T={t_max} "
                   f"(LLM={llm_dep or 'MEM0_LLM_MODEL|AZURE_OPENAI_DEPLOYMENT_NAME'}, "
-                  f"embed=text-embedding-3-large, cap={args.memory_token_cap})...", flush=True)
+                  f"embed={os.getenv('MEM0_EMBEDDING_MODEL') or 'text-embedding-3-large'}, "
+                  f"cap={args.memory_token_cap})...", flush=True)
             m0 = Mem0Backend(args.user_id, run_dir, llm_deployment=llm_dep,
                              token_cap=args.memory_token_cap)
             bstats = m0.build(bq, t_max, {"builder_model": args.model,

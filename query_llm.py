@@ -142,13 +142,11 @@ class QueryLLM:
             azure_deployment = self.args['models']['llm_model']
         azure_api_version = os.getenv("AZURE_OPENAI_API_VERSION")
 
-        print(f"Debug - Environment variables:")
-        print(f"  AZURE_OPENAI_ENDPOINT: {azure_endpoint}")
-        print(f"  AZURE_OPENAI_DEPLOYMENT_NAME: {azure_deployment}")
-        print(f"  AZURE_OPENAI_API_VERSION: {azure_api_version}")
-
         if azure_endpoint and azure_key and azure_deployment and azure_api_version:
             print("Using Azure OpenAI configuration")
+            print(f"  AZURE_OPENAI_ENDPOINT: {azure_endpoint}")
+            print(f"  deployment: {azure_deployment}")
+            print(f"  AZURE_OPENAI_API_VERSION: {azure_api_version}")
             self.client = AzureOpenAI(
                 azure_endpoint=azure_endpoint,
                 api_key=azure_key,
@@ -163,7 +161,8 @@ class QueryLLM:
             self.model = azure_deployment
         else:
             try:
-                print("Using OpenAI configuration")
+                print(f"Using OpenAI configuration (model={self.args['models']['llm_model']}, "
+                      f"base_url={os.getenv('OPENAI_BASE_URL') or 'default'})")
                 self.client = OpenAI(api_key=os.getenv("OPENAI_KEY"),
                                      timeout=180.0, max_retries=0)
                 self.model = self.args['models']['llm_model']

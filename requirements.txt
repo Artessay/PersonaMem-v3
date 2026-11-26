@@ -6,7 +6,8 @@
 #   pip install -r requirements.txt
 #
 # Required env vars for LLM calls (place in repo-root .env):
-#   AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_KEY, AZURE_OPENAI_DEPLOYMENT_NAME, AZURE_OPENAI_API_VERSION
+#   OpenAI-compatible (default): OPENAI_API_KEY, OPENAI_BASE_URL
+#   Azure (only used when set):  AZURE_OPENAI_ENDPOINT, AZURE_OPENAI_KEY, AZURE_OPENAI_DEPLOYMENT_NAME, AZURE_OPENAI_API_VERSION
 #   (Optional alternates: OPENAI_KEY, ANTHROPIC_API_KEY, GOOGLE_API_KEY)
 
 openai>=2.0
@@ -24,11 +25,21 @@ sentence-transformers>=2.7
 
 # Eval memory baselines:
 #   - `llm_memory` mode needs nothing beyond the base deps (pure-text memory).
-#   - `mem0` mode uses the REAL mem0ai library on Azure (LLM gpt-5.5 +
-#     text-embedding-3-large) with a local qdrant vector store. azure-identity is
-#     imported at mem0's azure module top-level even when an api_key is supplied.
+#   - `mem0` mode uses the REAL mem0ai library (OpenAI-compatible LLM + embedder by
+#     default, configured via OPENAI_API_KEY / OPENAI_BASE_URL / MEM0_LLM_MODEL /
+#     MEM0_EMBEDDING_MODEL / MEM0_EMBEDDING_DIMS; Azure only if AZURE_OPENAI_* are
+#     set) with a local qdrant vector store. azure-identity is imported at mem0's
+#     azure module top-level even when an api_key is supplied.
 mem0ai>=2.0,<3.0
 qdrant-client>=1.15
 azure-identity>=1.20
+# mem0 optional extras (silences the "spaCy lemma model" / "BM25 keyword search
+# disabled" warnings and enables entity extraction + BM25 hybrid search).
+# Installed individually instead of `mem0ai[nlp,extras]` to avoid the heavy
+# unrelated extras (boto3, elasticsearch, langchain, ...). mem0 auto-downloads
+# the spaCy `en_core_web_sm` model on first use; if that fails run:
+#   python -m spacy download en_core_web_sm
+spacy>=3.7.0
+fastembed>=0.3.1
 # `mcp_agent` mode mock MCP servers:
 fastmcp>=2.0
