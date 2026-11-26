@@ -21,6 +21,7 @@ import re
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -28,10 +29,13 @@ from evaluation.backend_query import BackendQuery
 from evaluation.memory_builder import (
     EMPTY_MEMORY,
     MEMORY_ALGOS,
+    MemoryBuildError,
+    _dump_state,
     build_checkpoints,
     build_global_stream,
     consolidate_evict,
     default_memory_config,
+    load_existing_checkpoints,
 )
 from evaluation.prompts import llm_memory_update_prompt
 
@@ -54,7 +58,7 @@ class FakeLLM:
         self.calls: list[dict] = []
 
     def query_llm(self, prompt, temperature=None, **kwargs):
-        self.calls.append({"temperature": temperature, "model": self.model})
+        self.calls.append({"temperature": temperature, "model": self.model, "prompt": prompt})
         cur = ""
         if "## Current memory" in prompt and "## Rolling summary so far" in prompt:
             cur = prompt.split("## Current memory", 1)[1].split("## Rolling summary so far", 1)[0]
@@ -190,17 +194,163 @@ def test_firewall_time_mask_and_monotonic():
         print("  ✓ firewall_time_mask_and_monotonic")
 
 
-def test_chunking_multiple_calls():
+def test_daily_chunking_ignores_legacy_event_limit():
     with tempfile.TemporaryDirectory() as d:
         base = Path(d)
         uid = _write_fixture(base)
         bq = BackendQuery(str(base))
         fake = FakeLLM()
         cfg = default_memory_config()
-        cfg.update({"chunk_k": 3})  # 12 events / 3 → several build calls
-        build_checkpoints(bq, uid, [1000], fake, cfg, algo=ALGO)
-        assert len(fake.calls) > 1, f"expected multiple chunked build calls, got {len(fake.calls)}"
-        print(f"  ✓ chunking_multiple_calls ({len(fake.calls)} build calls)")
+        cfg.update({"chunk_k": 3})
+        build_checkpoints(bq, uid, [135, 1000], fake, cfg, algo=ALGO)
+        assert len(fake.calls) == 2, f"expected one call per active boundary, got {len(fake.calls)}"
+        print("  PASS daily_chunking_ignores_legacy_event_limit")
+
+
+def test_context_budget_still_splits_large_days():
+    with tempfile.TemporaryDirectory() as d:
+        base = Path(d)
+        uid = _write_fixture(base)
+        fake = FakeLLM()
+        ledger = build_checkpoints(BackendQuery(str(base)), uid, [1000], fake,
+                                   {"chunk_tok_budget": 250}, algo=ALGO)
+        assert len(fake.calls) > 1, "context-budget safety split did not run"
+        assert "EVENT_0" in ledger.get(1000) and "EVENT_8" in ledger.get(1000)
+        print("  PASS context_budget_still_splits_large_days")
+
+
+def test_partial_resume_skips_completed_events_and_restores_summary():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+        base, run_dir = Path(d), Path(rd)
+        uid = _write_fixture(base)
+        bq = BackendQuery(str(base))
+        full = build_checkpoints(bq, uid, [135, 1000], FakeLLM(), algo=ALGO)
+        build_checkpoints(bq, uid, [135], FakeLLM(), algo=ALGO, run_dir=run_dir)
+        saved = run_dir / "memory_states" / f"{uid}_{ALGO}_T135.json"
+        before = saved.read_bytes()
+        summaries = {}
+        existing = load_existing_checkpoints(run_dir, uid, ALGO, summaries=summaries)
+        fake = FakeLLM()
+        resumed = build_checkpoints(bq, uid, [135, 1000], fake, algo=ALGO,
+                                    run_dir=run_dir, existing=existing,
+                                    existing_summaries=summaries)
+        assert len(fake.calls) == 1, "resume reissued completed build calls"
+        assert resumed.checkpoints == full.checkpoints, "resume changed the final memory"
+        prompt = fake.calls[0]["prompt"]
+        activity = prompt.split("## New activity", 1)[1]
+        assert "EVENT_0" not in activity and "EVENT_50" in activity
+        assert "## Rolling summary so far\nfake summary" in prompt
+        assert saved.read_bytes() == before, "resume overwrote its starting checkpoint"
+        assert not list(saved.parent.glob("*.tmp")), "checkpoint temp file was not replaced"
+        print("  PASS partial_resume_skips_completed_events_and_restores_summary")
+
+
+def test_legacy_checkpoints_resume_without_summary():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+        base, run_dir = Path(d), Path(rd)
+        uid = _write_fixture(base)
+        bq = BackendQuery(str(base))
+        build_checkpoints(bq, uid, [135], FakeLLM(), algo=ALGO, run_dir=run_dir)
+        saved = run_dir / "memory_states" / f"{uid}_{ALGO}_T135.json"
+        state = json.loads(saved.read_text())
+        state.pop("summary")
+        saved.write_text(json.dumps(state))
+        summaries = {}
+        existing = load_existing_checkpoints(run_dir, uid, ALGO, summaries=summaries)
+        fake = FakeLLM()
+        ledger = build_checkpoints(bq, uid, [135, 1000], fake, algo=ALGO,
+                                   existing=existing, existing_summaries=summaries)
+        assert len(fake.calls) == 1 and "EVENT_0" in ledger.get(1000)
+        assert "## Rolling summary so far\n(none yet)" in fake.calls[0]["prompt"]
+        print("  PASS legacy_checkpoints_resume_without_summary")
+
+
+def test_complete_resume_makes_no_calls():
+    existing = {135: "memory one", 1000: "memory two"}
+    fake = FakeLLM()
+    with patch("evaluation.memory_builder.build_global_stream") as stream:
+        ledger = build_checkpoints(None, "synthU", [135, 1000], fake, existing=existing)
+    stream.assert_not_called()
+    assert ledger.checkpoints == existing and not fake.calls
+    print("  PASS complete_resume_makes_no_calls")
+
+
+def test_resume_with_checkpoint_gap_does_not_leak_future_memory():
+    rows = [
+        {"t": 100, "app": "instagram", "hashtags": ["EVENT_0"]},
+        {"t": 500, "app": "instagram", "hashtags": ["EVENT_5"]},
+        {"t": 1100, "app": "instagram", "hashtags": ["EVENT_88"]},
+    ]
+    cached = "# USER MEMORY\n- EVENT_0\n- EVENT_77"
+    with patch("evaluation.memory_builder.build_global_stream", return_value=rows):
+        ledger = build_checkpoints(None, "synthU", [135, 1000, 1200], FakeLLM(),
+                                   existing={1000: cached})
+    assert "EVENT_77" not in ledger.get(135), "future checkpoint leaked into missing boundary"
+    assert ledger.get(1000) == cached
+    assert "EVENT_77" in ledger.get(1200), "later update ignored the reused checkpoint"
+    assert "EVENT_88" in ledger.get(1200)
+    print("  PASS resume_with_checkpoint_gap_does_not_leak_future_memory")
+
+
+def test_failed_update_preserves_checkpoint_and_can_resume():
+    class FailingLLM(FakeLLM):
+        def query_llm(self, prompt, **kwargs):
+            if self.calls:
+                raise TimeoutError("Request timed out.")
+            return super().query_llm(prompt, **kwargs)
+
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+        base, run_dir = Path(d), Path(rd)
+        uid = _write_fixture(base)
+        bq = BackendQuery(str(base))
+        try:
+            build_checkpoints(bq, uid, [135, 1000], FailingLLM(), algo=ALGO, run_dir=run_dir)
+            raise AssertionError("failed update was silently skipped")
+        except MemoryBuildError as exc:
+            assert isinstance(exc.__cause__, TimeoutError)
+            assert "T=1000" in str(exc) and "--resume" in str(exc)
+        summaries = {}
+        existing = load_existing_checkpoints(run_dir, uid, ALGO, summaries=summaries)
+        assert set(existing) == {135}, "failed boundary was persisted as completed"
+        fake = FakeLLM()
+        ledger = build_checkpoints(bq, uid, [135, 1000], fake, algo=ALGO,
+                                   run_dir=run_dir, existing=existing,
+                                   existing_summaries=summaries)
+        assert len(fake.calls) == 1 and "EVENT_8" in ledger.get(1000)
+        print("  PASS failed_update_preserves_checkpoint_and_can_resume")
+
+
+def test_empty_response_is_not_saved_as_completed_memory():
+    with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as rd:
+        base, run_dir = Path(d), Path(rd)
+        uid = _write_fixture(base)
+        fake = FakeLLM()
+        fake.query_llm = lambda *args, **kwargs: None
+        try:
+            build_checkpoints(BackendQuery(str(base)), uid, [135], fake,
+                              algo=ALGO, run_dir=run_dir)
+            raise AssertionError("empty response was treated as a successful update")
+        except MemoryBuildError as exc:
+            assert "empty response" in str(exc)
+        assert load_existing_checkpoints(run_dir, uid, ALGO) == {}
+        print("  PASS empty_response_is_not_saved_as_completed_memory")
+
+
+def test_interrupted_checkpoint_write_preserves_last_valid_state():
+    with tempfile.TemporaryDirectory() as rd:
+        run_dir = Path(rd)
+        _dump_state(run_dir, "synthU", 135, "old memory", {}, ALGO, summary="old summary")
+        with patch("evaluation.memory_builder.json.dump", side_effect=OSError("write interrupted")):
+            try:
+                _dump_state(run_dir, "synthU", 135, "new memory", {}, ALGO)
+                raise AssertionError("write failure was swallowed")
+            except OSError:
+                pass
+        summaries = {}
+        loaded = load_existing_checkpoints(run_dir, "synthU", ALGO, summaries=summaries)
+        assert loaded == {135: "old memory"} and summaries == {135: "old summary"}
+        assert not list((run_dir / "memory_states").glob("*.tmp"))
+        print("  PASS interrupted_checkpoint_write_preserves_last_valid_state")
 
 
 def test_single_algo():
@@ -221,13 +371,14 @@ def test_single_algo():
 
 def test_prompt_is_neutral_and_text_only():
     """The build prompt must be GENERAL: no app-name enumeration, no benchmark-
-    dimension special-casing, no embeddings/retrieval — but it DOES mention the
-    explicit+implicit framing, the four maintenance actions, and the token cap."""
+    dimension special-casing, no embeddings/retrieval. The current lean prompt
+    requires persona/preferences, maintenance actions, output tags and a cap."""
     p = llm_memory_update_prompt("MEM", "SUM", "EVENTS").lower()
     # the four maintenance actions the user asked for
     for action in ("add", "edit", "remove", "merge"):
         assert action in p, f"prompt missing maintenance action {action!r}"
-    assert "infer" in p and "pattern" in p, "prompt must capture inferred-from-pattern preferences"
+    assert "persona" in p and "preferences" in p
+    assert "<memory>" in p and "<summary>" in p
     # the prompt must state the enforced budget, derived from the single source of
     # truth (never a hardcoded literal that can drift from the real cap).
     cap = default_memory_config()["token_cap"]
@@ -246,7 +397,6 @@ def test_prompt_is_neutral_and_text_only():
     # but must never INSTRUCT retrieval (top-k / ANN / cosine).
     for banned in ("top-k", "cosine", "nearest neighbor", "retrieve top", "ann lookup"):
         assert banned not in p, f"prompt instructs retrieval: {banned!r}"
-    assert "no embeddings" in p or "uses no embedding" in p, "prompt should state it is vector-free"
     print("  ✓ prompt_is_neutral_and_text_only")
 
 

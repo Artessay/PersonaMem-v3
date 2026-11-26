@@ -809,6 +809,22 @@ Shared properties (held constant for a fair A/B):
 
 The `llm_memory` ledger is built **once per persona, then reused**. `build_checkpoints` (`evaluation/memory_builder.py`) folds the cross-app history **one `update_step` per DAY boundary** — each call is a whole-document rewrite of the running memory (prev memory + that day's events → new memory), enforced to `--memory_token_cap` by `consolidate_evict`. A persona with an N-day history is therefore **N sequential LLM calls** (each day depends on the prior day — the build is inherently serial *within* a persona). Each `T_test` checkpoint is persisted to `{run_dir}/memory_states/{uid}_llm_memory_T{t}.json`.
 
+**Timeouts and recovery.** The OpenAI-compatible memory builder has its own
+`--memory_builder_timeout` (default 300 seconds, with a 320-second hard deadline)
+and `--memory_builder_max_retries` (default 3 additional retries for timeout,
+connection, or HTTP 5xx errors, with 2/4/8-second backoff). The shared total
+attempt cap remains 8, including rate-limit retries. Answer/judge clients retain
+their 180-second timeout and one transient retry. Logs report each build step's
+boundary, event count, token count, duration, and transient retries. If a build
+still fails, it exits without marking that boundary complete or starting the
+answer phase. Rerun the same command with `--resume`: partial ledgers now restore
+the last checkpoint before the first missing boundary, rather than replaying
+already-built days. New checkpoints atomically save both memory and rolling
+summary; older checkpoints remain readable with an empty rolling summary.
+`--retry_failed` and `--retry_empty` repair answer rows, not memory-build calls.
+`--memory_chunk_k` is legacy/unused for this mode; only the 16,000-token event
+budget can split an unusually large day's update.
+
 **Two ways the build runs:**
 
 1. **Coupled (default).** A plain `run_eval.py --mode llm_memory` run builds the ledger first, then answers the benchmark against it in the same process. Simple, but the build phase is throttled by whatever cross-persona concurrency you sized for the *answer* phase (e.g. `--gpt-workers 8`, a few personas at a time).
@@ -1055,9 +1071,11 @@ The same LLM judge is used across all eval modes (`agent_tools`, `codex_agent`, 
 | `--mode` | `llm_longctx` | One of `llm_longctx`, `llm_memory`, `mem0`, `mcp_agent`, `claude_code`, `codex` (legacy aliases: `agent_tools` → `claude_code`, `codex_agent` → `codex`) |
 | `--model` | `$EVAL_MODEL` or `gpt-5.5` | Baseline model for `llm_longctx` / `llm_memory` / `mem0`; Codex CLI model for `codex_agent` |
 | `--memory_token_cap` | `4096` | Max tokens of memory injected per query (`llm_memory`/`mem0` modes). Single source of truth: `DEFAULT_MEMORY_TOKEN_CAP` in `evaluation/prompts.py`. |
-| `--memory_chunk_k` | `40` | Max events per memory-build LLM call (`llm_memory`/`mem0` modes) |
+| `--memory_chunk_k` | `40` | Max events per `mem0` build call; legacy/unused in daily `llm_memory` builds |
 | `--memory_builder_model` | `=--model` | Model that builds the memory (`llm_memory`/`mem0` modes) |
 | `--memory_builder_temperature` | `0.0` | Temperature for memory-build calls (`llm_memory` mode) |
+| `--memory_builder_timeout` | `300` | OpenAI-compatible `llm_memory` builder timeout in seconds; hard deadline adds 20 seconds |
+| `--memory_builder_max_retries` | `3` | Additional builder retries for timeout/connection/5xx errors; shared total attempt cap is 8 |
 | `--claude_model` | `$EVAL_CLAUDE_MODEL` or `sonnet` | Claude Code subagent model (`haiku`/`sonnet`/`opus`) |
 | `--judge_model` | `$EVAL_JUDGE_MODEL` or `gpt-5.5` | LLM judge model |
 | `--workers` | `8` | Parallel worker count for non-agentic rows (12 over-saturated Azure gpt-5.5 → 429s). Agentic writes always sequential. `--workers 1` = original sequential behavior. |

@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 import shutil
+from functools import wraps
 from pathlib import Path
 
 from evaluation.backend_query import BackendQuery
@@ -65,7 +66,8 @@ MEM0_CUSTOM_INSTRUCTIONS = (
     "demographics."
 )
 
-EMBED_DIMS = 3072  # text-embedding-3-large
+EMBED_DIMS = 4096  # qwen3_embedding_8b
+DEFAULT_MEM0_LLM_MAX_TOKENS = 16384
 
 _PATCHED = False
 
@@ -123,7 +125,8 @@ def _embedder_config(env: dict) -> tuple[dict, int]:
     `MEM0_EMBEDDING_MODEL` (default `text-embedding-3-large`),
     `MEM0_EMBEDDING_DIMS` (qdrant collection dims only, default 3072; set it to
     the model's NATIVE output size, e.g. 4096 for qwen3_embedding_8b — it is NOT
-    sent to the embeddings API as `dimensions`).
+    sent to the embeddings API as `dimensions`). Requires mem0ai 2.x, which
+    omits API `dimensions` when `embedding_dims` is not explicitly configured.
     """
     dims = int(os.getenv("MEM0_EMBEDDING_DIMS") or EMBED_DIMS)
     if _use_azure_embedder():
@@ -171,7 +174,12 @@ def _llm_config(env: dict, model: str | None) -> dict:
 
     Default (OpenAI-compatible): `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
     `MEM0_LLM_MODEL` (default `gpt-5.5`). An explicit `model` arg wins.
+    `MEM0_LLM_MAX_TOKENS` controls the extraction completion budget (default
+    16384); reasoning-capable backends need room for both reasoning and JSON.
     """
+    max_tokens = int(os.getenv("MEM0_LLM_MAX_TOKENS") or DEFAULT_MEM0_LLM_MAX_TOKENS)
+    if max_tokens <= 0:
+        raise ValueError("MEM0_LLM_MAX_TOKENS must be a positive integer")
     if _use_azure_llm():
         missing = [k for k in ("key", "endpoint", "api_version") if not env[k]]
         if missing:
@@ -181,6 +189,7 @@ def _llm_config(env: dict, model: str | None) -> dict:
             "provider": "azure_openai",
             "config": {
                 "model": dep,
+                "max_tokens": max_tokens,
                 "azure_kwargs": {
                     "api_key": env["key"],
                     "azure_deployment": dep,
@@ -195,11 +204,30 @@ def _llm_config(env: dict, model: str | None) -> dict:
     cfg = {
         "model": model or os.getenv("MEM0_LLM_MODEL") or "gpt-5.5",
         "api_key": api_key,
+        "max_tokens": max_tokens,
     }
     base_url = os.getenv("OPENAI_BASE_URL")
     if base_url:
         cfg["openai_base_url"] = base_url
     return {"provider": "openai", "config": cfg}
+
+
+def _guard_empty_llm_response(llm) -> None:
+    """Do not let mem0 interpret a truncated, empty completion as no facts."""
+    generate = llm.generate_response
+
+    @wraps(generate)
+    def checked_generate(*args, **kwargs):
+        response = generate(*args, **kwargs)
+        if response is None or (isinstance(response, str) and not response.strip()):
+            raise RuntimeError(
+                "mem0 LLM returned an empty response; reasoning may have exhausted "
+                "the completion budget. Increase MEM0_LLM_MAX_TOKENS and rebuild "
+                "the store instead of continuing with missing memories."
+            )
+        return response
+
+    llm.generate_response = checked_generate
 
 
 def _mem0_config(store_dir: Path, collection: str, llm_model: str | None = None) -> dict:
@@ -241,6 +269,7 @@ class Mem0Backend:
         self.store_dir.mkdir(parents=True, exist_ok=True)
         cfg = _mem0_config(self.store_dir, f"u{self.user_id}", llm_deployment)
         self.memory = Memory.from_config(cfg)
+        _guard_empty_llm_response(self.memory.llm)
         self.build_stats = {"n_events": 0, "n_chunks": 0, "n_memories": 0}
 
     # -- build -------------------------------------------------------------

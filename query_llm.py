@@ -1,15 +1,11 @@
-from openai import OpenAI, AzureOpenAI
-import timeout_decorator
+from openai import OpenAI, AzureOpenAI, APIConnectionError
 from data_preparation import utils
 import os
 import re
 from dotenv import load_dotenv
 import json
-import requests
 import hashlib
-from urllib.parse import urlparse
-from typing import Any, List, Dict, Optional
-from tqdm.asyncio import tqdm_asyncio, tqdm
+import math
 import asyncio
 import time
 import base64
@@ -40,6 +36,13 @@ except ImportError:
 class QueryLLM:
     def __init__(self, args, rate_limit_per_min=50):
         self.args = args
+        self.request_timeout_s = float(args.get("request_timeout_s", 180.0))
+        self.request_deadline_s = self.request_timeout_s + 20.0
+        self.max_timeout_retries = int(args.get("max_timeout_retries", 1))
+        if not math.isfinite(self.request_timeout_s) or self.request_timeout_s <= 0:
+            raise ValueError("request_timeout_s must be finite and positive")
+        if self.max_timeout_retries < 0:
+            raise ValueError("max_timeout_retries must be non-negative")
         # Use thread-safe dictionary to store history for each thread
         self.thread_histories = defaultdict(list)
         self.request_times = []
@@ -151,11 +154,8 @@ class QueryLLM:
                 azure_endpoint=azure_endpoint,
                 api_key=azure_key,
                 api_version=azure_api_version,
-                # Hard per-request timeout so a STALLED reasoning call (server
-                # streams 0 bytes) fails in 3 min instead of hanging on the SDK's
-                # ~10-min default. max_retries=0: retries are owned by
-                # _openai_create_with_retry (429 + timeout + connection).
-                timeout=180.0,
+                # Retries are owned by _openai_create_with_retry, not the SDK.
+                timeout=self.request_timeout_s,
                 max_retries=0,
             )
             self.model = azure_deployment
@@ -164,7 +164,7 @@ class QueryLLM:
                 print(f"Using OpenAI configuration (model={self.args['models']['llm_model']}, "
                       f"base_url={os.getenv('OPENAI_BASE_URL') or 'default'})")
                 self.client = OpenAI(api_key=os.getenv("OPENAI_KEY"),
-                                     timeout=180.0, max_retries=0)
+                                     timeout=self.request_timeout_s, max_retries=0)
                 self.model = self.args['models']['llm_model']
             except Exception as e:
                 raise ValueError(
@@ -449,12 +449,9 @@ class QueryLLM:
     def _create_with_deadline(self, openai_kwargs, deadline_s=200.0):
         """Wall-clock HARD deadline around chat.completions.create.
 
-        The httpx read-timeout (180s) does not reliably fire when the Azure
-        gpt-5.5 deployment holds a connection open while a reasoning generation
-        is stuck server-side (0 bytes, no error). Run the call in a worker thread
-        and enforce a hard wall-clock cap; on deadline, abandon the (leaked)
-        thread — we can't kill a blocked C-level socket read — and raise so the
-        caller's retry/drop logic fires instead of the whole build/eval hanging.
+        Socket read timeouts do not bound total wall time. Run the call in a
+        worker thread and enforce a wall-clock cap independently. On deadline,
+        abandon the thread and raise so the caller can retry or stop the build.
 
         Uses a DAEMON thread (not ThreadPoolExecutor) so a wedged call does NOT
         block process exit — the leaked thread is abandoned and dies with the
@@ -476,53 +473,62 @@ class QueryLLM:
             kind, val = out.get(timeout=deadline_s)
         except _q.Empty:
             raise TimeoutError(
-                f"request timeout: hard {deadline_s:.0f}s deadline exceeded "
-                f"(server stalled, 0 bytes)")
+                f"request timeout: hard {deadline_s:.0f}s deadline exceeded")
         if kind == "err":
             raise val
         return val
 
-    def _openai_create_with_retry(self, openai_kwargs, max_retries=8, max_timeout_retries=1):
-        """OpenAI/Azure chat.completions.create with backoff on 429 / rate-limit,
-        plus a one-shot fallback for deployments that reject a non-default
-        temperature (e.g. gpt-5.5).
+    def _openai_create_with_retry(self, openai_kwargs, max_retries=8, max_timeout_retries=None):
+        """Bounded retries for rate limits, timeouts, connections and HTTP 5xx.
 
-        Long-context prompts are token-heavy and burst past Azure's per-minute
-        token budget, so under concurrency we hit transient 429s. Previously the
-        call had no retry (only Gemini did), so the row failed with status=error
-        and the aggregator scored it 0 — silently deflating the long-context
-        headline. Honor the server's retry hint (or exponential backoff) and
-        retry; non-rate-limit errors re-raise immediately."""
+        `max_retries` is the total attempt limit; `max_timeout_retries` bounds
+        additional transient-error attempts independently of rate-limit retries.
+        Permanent errors re-raise immediately, except unsupported temperature.
+        """
         import time as _t, re as _re
+        if max_timeout_retries is None:
+            max_timeout_retries = self.max_timeout_retries
+        if max_retries < 1 or max_timeout_retries < 0:
+            raise ValueError("retry limits must allow at least one attempt")
         timeout_retries = 0
         for attempt in range(max_retries):
+            started = _t.monotonic()
             try:
-                return self._create_with_deadline(openai_kwargs, deadline_s=200.0)
+                return self._create_with_deadline(
+                    openai_kwargs, deadline_s=self.request_deadline_s)
             except Exception as e:
                 msg = str(e)
                 low = msg.lower()
+                if attempt == max_retries - 1:
+                    raise
                 # Deployment rejects a non-default temperature → drop it and retry
                 # once (does not consume a backoff sleep).
                 if "temperature" in low and "temperature" in openai_kwargs:
                     openai_kwargs.pop("temperature", None)
                     continue
-                is_rl = ("429" in msg or "too many requests" in low
+                status = getattr(e, "status_code", None)
+                is_rl = (status == 429 or "429" in msg or "too many requests" in low
                          or "rate limit" in low or "rate_limit" in low)
                 etype = type(e).__name__
-                is_transient = ("timeout" in low or "timed out" in low
+                is_transient = (isinstance(e, (APIConnectionError, TimeoutError))
+                                or status == 408
+                                or (isinstance(status, int) and 500 <= status < 600)
+                                or "timeout" in low or "timed out" in low
                                 or "connection" in low or "stalled" in low
                                 or "deadline" in low
                                 or etype in ("APITimeoutError", "APIConnectionError",
                                              "TimeoutError"))
                 if is_transient and not is_rl:
-                    # The 180s client timeout fired (stalled / dropped request).
-                    # Re-issue on a fresh connection ONCE; if it stalls again, give
-                    # up and raise so the caller DROPS this query rather than the
-                    # whole build/eval hanging on one wedged call.
                     timeout_retries += 1
                     if timeout_retries > max_timeout_retries:
                         raise
-                    _t.sleep(2.0)
+                    delay = min(2 ** timeout_retries, 30)
+                    print(f"[QueryLLM] model={self.model} {etype} after "
+                          f"{_t.monotonic() - started:.1f}s; transient retry "
+                          f"{timeout_retries}/{max_timeout_retries} in {delay}s "
+                          f"(request_timeout={self.request_timeout_s:g}s, "
+                          f"hard_deadline={self.request_deadline_s:g}s)", flush=True)
+                    _t.sleep(delay)
                     continue
                 if not is_rl or attempt == max_retries - 1:
                     raise

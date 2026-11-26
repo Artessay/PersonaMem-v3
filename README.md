@@ -30,7 +30,12 @@ Third release in the PersonaMem series:
 ## Setup
 
 ```bash
+conda create -n persona python=3.12 -y
+conda activate persona
 pip install -r requirements.txt
+```
+
+```bash
 cp .env.example .env        # fill in Azure OpenAI / Gemini credentials
 # download the full source engagement data (facebook/gistbench) and convert it to the input CSV:
 python scripts/download_gistbench.py                # → data/gistbench_input.csv

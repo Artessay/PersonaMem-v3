@@ -26,6 +26,7 @@ import argparse
 import csv
 import datetime as dt
 import json
+import math
 import os
 import sys
 import time
@@ -159,11 +160,17 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--memory_token_cap", type=int, default=DEFAULT_MEMORY_TOKEN_CAP,
                    help="Max tokens for the consolidated memory injected per query (com/mem0 modes)")
     p.add_argument("--memory_chunk_k", type=int, default=40,
-                   help="Max events per memory-build LLM call (com/mem0 modes)")
+                   help="Max events per mem0 build call; legacy/unused for llm_memory (daily updates)")
     p.add_argument("--memory_builder_model", default=None,
                    help="Model that builds the memory (com/mem0 modes). Defaults to --model.")
     p.add_argument("--memory_builder_temperature", type=float, default=0.0,
                    help="Temperature for memory-build calls (com/mem0 modes; default 0.0 for determinism)")
+    p.add_argument("--memory_builder_timeout", type=float, default=300.0,
+                   help="OpenAI-compatible llm_memory builder request timeout in seconds "
+                        "(default 300; hard deadline adds 20 seconds)")
+    p.add_argument("--memory_builder_max_retries", type=int, default=3,
+                   help="Additional llm_memory builder retries for timeout/connection/5xx "
+                        "errors (default 3; rate limits retain the shared 8-attempt cap)")
     p.add_argument("--limit", type=int, default=None,
                    help="Cap total query rows (for quick smoke tests)")
     p.add_argument("--task", default=None,
@@ -215,6 +222,10 @@ def _parse_args() -> argparse.Namespace:
                         "dedicated worker because they share writes.jsonl. "
                         "--workers 1 disables parallelism (original behavior).")
     args = p.parse_args()
+    if not math.isfinite(args.memory_builder_timeout) or args.memory_builder_timeout <= 0:
+        p.error("--memory_builder_timeout must be finite and positive")
+    if args.memory_builder_max_retries < 0:
+        p.error("--memory_builder_max_retries must be non-negative")
     # Canonical public names -> internal mode identifiers (results layouts,
     # dispatch checks, and the matrix driver all use the internal names).
     args.mode = {"claude_code": "agent_tools", "codex": "codex_agent"}.get(args.mode, args.mode)
@@ -942,7 +953,7 @@ def main() -> int:
         print(f"[run_eval] mem0 store ready: {bstats}", flush=True)
     elif args.mode == "llm_memory" and not args.dry_run:
         from evaluation.memory_builder import (
-            build_checkpoints, default_memory_config, load_existing_checkpoints,
+            MemoryBuildError, build_checkpoints, default_memory_config, load_existing_checkpoints,
         )
         # Independent builder client: the memory-build API calls must be SEPARATE
         # from the per-query answer calls — its OWN QueryLLM instance (+ own
@@ -952,7 +963,9 @@ def main() -> int:
         from query_llm import QueryLLM
         _builder_model = args.memory_builder_model or args.model
         builder_client = QueryLLM(
-            {"models": {"llm_model": _builder_model}},
+            {"models": {"llm_model": _builder_model},
+             "request_timeout_s": args.memory_builder_timeout,
+             "max_timeout_retries": args.memory_builder_max_retries},
             rate_limit_per_min=args.rate_limit,
         )
         mem_cfg = default_memory_config()
@@ -979,16 +992,26 @@ def main() -> int:
         _lo = min(_ev_ts) if _ev_ts else min(_query_ts)
         # midnight (UTC) of the first activity day .. the day AFTER the last query
         boundaries = list(range((_lo // _DAY) * _DAY, ((_t_hi // _DAY) + 2) * _DAY, _DAY))
-        existing = load_existing_checkpoints(run_dir, args.user_id, args.mode) if args.resume else None
+        existing_summaries = {}
+        existing = (load_existing_checkpoints(run_dir, args.user_id, args.mode,
+                                             summaries=existing_summaries)
+                    if args.resume else None)
         _usage_before = (builder_client.get_usage_totals()
                          if hasattr(builder_client, "get_usage_totals") else None)
         print(f"[run_eval] {args.mode} mode: building memory ledger over {len(boundaries)} "
               f"DAY boundaries (builder={mem_cfg['builder_model']}, "
-              f"cap={mem_cfg['token_cap']}, chunk_k={mem_cfg['chunk_k']})...", flush=True)
-        ledger = build_checkpoints(
-            bq, args.user_id, boundaries, builder_client, mem_cfg,
-            algo=args.mode, run_dir=run_dir, existing=existing,
-        )
+              f"cap={mem_cfg['token_cap']}, timeout={args.memory_builder_timeout:g}s, "
+              f"transient_retries={args.memory_builder_max_retries}, "
+              f"cached={len(existing or {})})...", flush=True)
+        try:
+            ledger = build_checkpoints(
+                bq, args.user_id, boundaries, builder_client, mem_cfg,
+                algo=args.mode, run_dir=run_dir, existing=existing,
+                existing_summaries=existing_summaries,
+            )
+        except MemoryBuildError as exc:
+            print(f"[run_eval] memory build failed: {exc}", file=sys.stderr, flush=True)
+            return 1
         memory_checkpoints = ledger.checkpoints
         snapshot_cache.attach_memory_checkpoints(memory_checkpoints)
         # Prefer provider-reported usage delta (includes cache reads); fall back

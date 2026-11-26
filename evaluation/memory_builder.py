@@ -35,6 +35,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
 
 from evaluation.backend_query import APPS, BackendQuery
@@ -45,6 +46,10 @@ from evaluation.prompts import llm_memory_update_prompt, DEFAULT_MEMORY_TOKEN_CA
 # real `mem0ai` library is the OTHER memory baseline and lives in
 # `mem0_backend.py` — it is NOT built through this module.
 MEMORY_ALGOS = ("llm_memory",)
+
+
+class MemoryBuildError(RuntimeError):
+    """A memory update failed; later checkpoints must not omit its events."""
 
 # Stable tie-break so the merged stream is byte-deterministic across runs.
 APP_ORDER = {app: i for i, app in enumerate(APPS)}
@@ -210,6 +215,8 @@ def update_step(
     prompt = llm_memory_update_prompt(memory, summary, _render_chunk(chunk),
                                       token_cap=token_cap)
     resp = llm_client.query_llm(prompt, temperature=temperature) or ""
+    if not resp.strip():
+        raise ValueError("memory builder returned an empty response")
     new_m, new_s = _parse_memory_summary(resp, memory, summary)
     new_m = consolidate_evict(new_m, token_cap, model=model)
     return new_m, new_s, count_tokens(prompt, model), count_tokens(resp, model)
@@ -300,6 +307,7 @@ def build_checkpoints(
     algo: str = "llm_memory",
     run_dir=None,
     existing: dict[int, str] | None = None,
+    existing_summaries: dict[int, str] | None = None,
 ) -> MemoryLedger:
     """Walk the user's global event stream ONCE in ascending order and snapshot
     the consolidated persona/preference memory at each ascending `T_test`
@@ -309,9 +317,9 @@ def build_checkpoints(
     event with `t < b` and BEFORE folding any event with `t >= b`. Because the
     stream is sorted ascending, that is a clean prefix cut.
 
-    `existing` (resume): boundaries already present are reused; the walk still
-    folds their events so later boundaries are correct, but skips re-spending on
-    boundaries we already have.
+    `existing` (resume): restore the last checkpoint before the first missing
+    boundary and skip events already folded into it. `existing_summaries`
+    restores the rolling summary too; legacy checkpoints start with no summary.
     """
     if algo not in MEMORY_ALGOS:
         raise ValueError(f"unknown memory algo {algo!r}; expected one of {MEMORY_ALGOS}")
@@ -336,28 +344,59 @@ def build_checkpoints(
     memory, summary = EMPTY_MEMORY, ""
     buffer: list[dict] = []
     bi = 0
+    existing_summaries = existing_summaries or {}
+    first_missing = next(b for b in boundaries if b not in ledger.checkpoints)
+    prior = [b for b in ledger.checkpoints if b < first_missing]
+    if prior:
+        resume_b = max(prior)
+        memory = ledger.checkpoints[resume_b]
+        summary = existing_summaries.get(resume_b, "")
+        rows = [row for row in rows if row["t"] >= resume_b]
+        while bi < len(boundaries) and boundaries[bi] <= resume_b:
+            bi += 1
+        print(f"[memory_builder] user={user_id} resumed at T={resume_b}; "
+              f"{len(rows)} events remaining", flush=True)
 
     def _flush() -> None:
         nonlocal memory, summary, buffer
         if not buffer:
             return
-        memory, summary, in_tok, out_tok = update_step(
-            memory, summary, buffer, llm_client, algo=algo,
-            temperature=cfg["builder_temperature"], token_cap=cap, model=model,
-        )
+        boundary = boundaries[bi] if bi < len(boundaries) else boundaries[-1]
+        started = time.monotonic()
+        print(f"[memory_builder] user={user_id} update={ledger.build_stats['calls'] + 1} "
+              f"T={boundary} events={len(buffer)} "
+              f"event_tokens={count_tokens(_render_chunk(buffer), model)}", flush=True)
+        try:
+            memory, summary, in_tok, out_tok = update_step(
+                memory, summary, buffer, llm_client, algo=algo,
+                temperature=cfg["builder_temperature"], token_cap=cap, model=model,
+            )
+        except Exception as exc:
+            raise MemoryBuildError(
+                f"user={user_id} builder={model or getattr(llm_client, 'model', '?')} "
+                f"T={boundary} events={len(buffer)}: {type(exc).__name__}: {exc}. "
+                "No later checkpoint was written; rerun with --resume to continue "
+                "from the last completed checkpoint."
+            ) from exc
         ledger.build_stats["input_tokens"] += in_tok
         ledger.build_stats["output_tokens"] += out_tok
         ledger.build_stats["calls"] += 1
+        print(f"[memory_builder] user={user_id} T={boundary} updated in "
+              f"{time.monotonic() - started:.1f}s", flush=True)
         buffer = []
 
     def _snapshot(b: int) -> None:
+        nonlocal memory, summary
         # Reuse an existing checkpoint string if resuming; else render now.
         snap = ledger.checkpoints.get(b)
         if snap is None:
             snap = consolidate_evict(memory, cap, model=model)
             ledger.checkpoints[b] = snap
+        else:
+            memory = snap
+            summary = existing_summaries.get(b, "")
         if run_dir is not None:
-            _dump_state(run_dir, user_id, b, snap, ledger.build_stats, algo)
+            _dump_state(run_dir, user_id, b, snap, ledger.build_stats, algo, summary=summary)
 
     for row in rows:
         # Before consuming a row at time t, snapshot every boundary <= t: all
@@ -384,31 +423,43 @@ def build_checkpoints(
     return ledger
 
 
-def _dump_state(run_dir, user_id: str, t_test: int, memory: str, build_stats: dict, algo: str) -> None:
+def _dump_state(run_dir, user_id: str, t_test: int, memory: str, build_stats: dict,
+                algo: str, *, summary: str = "") -> None:
     """Write a debug/resume checkpoint under run_dir ONLY (never backend/).
     Namespaced by `algo` (the memory-mode label) for stable state filenames."""
     from pathlib import Path
+    from tempfile import NamedTemporaryFile
     states_dir = Path(run_dir) / "memory_states"
     states_dir.mkdir(parents=True, exist_ok=True)
-    (states_dir / f"{user_id}_{algo}_T{t_test}.json").write_text(
-        json.dumps(
-            {
-                "user_id": user_id,
-                "algo": algo,
-                "t_test": t_test,
-                "memory": memory,
-                "build_calls": build_stats.get("calls"),
-                "build_input_tokens": build_stats.get("input_tokens"),
-                "build_output_tokens": build_stats.get("output_tokens"),
-                "n_events": build_stats.get("n_events"),
-            },
-            ensure_ascii=False, indent=2,
-        ),
-        encoding="utf-8",
-    )
+    state_path = states_dir / f"{user_id}_{algo}_T{t_test}.json"
+    # Replace atomically so an interrupted write cannot destroy a resume point.
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=states_dir,
+                                prefix=f".{state_path.name}.", suffix=".tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(
+                {
+                    "user_id": user_id,
+                    "algo": algo,
+                    "t_test": t_test,
+                    "memory": memory,
+                    "summary": summary,
+                    "build_calls": build_stats.get("calls"),
+                    "build_input_tokens": build_stats.get("input_tokens"),
+                    "build_output_tokens": build_stats.get("output_tokens"),
+                    "n_events": build_stats.get("n_events"),
+                },
+                tmp, ensure_ascii=False, indent=2,
+            )
+        tmp_path.replace(state_path)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
-def load_existing_checkpoints(run_dir, user_id: str, algo: str) -> dict[int, str]:
+def load_existing_checkpoints(run_dir, user_id: str, algo: str, *,
+                              summaries: dict[int, str] | None = None) -> dict[int, str]:
     """Reload persisted checkpoints for `algo` (for --resume) so we skip rebuilding."""
     from pathlib import Path
     states_dir = Path(run_dir) / "memory_states"
@@ -419,6 +470,8 @@ def load_existing_checkpoints(run_dir, user_id: str, algo: str) -> dict[int, str
         try:
             d = json.loads(p.read_text(encoding="utf-8"))
             out[int(d["t_test"])] = d["memory"]
+            if summaries is not None:
+                summaries[int(d["t_test"])] = d.get("summary", "")
         except Exception:
             continue
     return out
