@@ -1,6 +1,6 @@
 from openai import OpenAI, AzureOpenAI, APIConnectionError
 from data_preparation import utils
-from llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 import os
 import re
 from dotenv import load_dotenv

@@ -48,7 +48,7 @@ from evaluation.inference_utils import SnapshotCache
 from evaluation.run_eval_dispatch import DispatchContext, dispatch_single
 from evaluation.task_registry import QUERIES_CSV_VERSION
 from evaluation.prompts import DEFAULT_MEMORY_TOKEN_CAP
-from llm_config import resolve_max_output_tokens
+from common.llm_config import resolve_max_output_tokens
 
 try:
     from tqdm import tqdm

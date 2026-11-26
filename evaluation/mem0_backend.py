@@ -42,7 +42,7 @@ import os
 import shutil
 from functools import wraps
 from pathlib import Path
-from llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 
 from evaluation.backend_query import BackendQuery
 from evaluation.inference_utils import count_tokens

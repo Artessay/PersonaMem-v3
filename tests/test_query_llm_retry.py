@@ -20,7 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from openai import APITimeoutError, APIConnectionError, InternalServerError
 from openai.types.chat import ChatCompletion
 from query_llm import LLMResponseError, QueryLLM
-from llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 from evaluation import run_eval
 from evaluation.memory_builder import MemoryBuildError, MemoryLedger
 
