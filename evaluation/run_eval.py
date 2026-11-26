@@ -919,7 +919,7 @@ def main() -> int:
                       "reused_store": True}
         else:
             print(f"[run_eval] mem0 mode: building real-mem0 store up to T={t_max} "
-                  f"(LLM={llm_dep or 'AZURE_OPENAI_DEPLOYMENT_NAME'}, "
+                  f"(LLM={llm_dep or 'MEM0_LLM_MODEL|AZURE_OPENAI_DEPLOYMENT_NAME'}, "
                   f"embed=text-embedding-3-large, cap={args.memory_token_cap})...", flush=True)
             m0 = Mem0Backend(args.user_id, run_dir, llm_deployment=llm_dep,
                              token_cap=args.memory_token_cap)

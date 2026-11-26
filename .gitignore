@@ -19,6 +19,7 @@ hashtags_*.tsv
 .claude/
 ray_*/
 docs/
+
 # All persona data (backend/ plus any backend_* experiment variant) stays off GitHub
 backend*/
 data/

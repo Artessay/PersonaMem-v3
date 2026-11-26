@@ -1,12 +1,18 @@
-"""Real `mem0ai` memory baseline, configured fully on Azure OpenAI.
+"""Real `mem0ai` memory baseline (OpenAI by default, Azure only if explicitly configured).
 
 This is the SECOND memory baseline (mode `mem0`), distinct from the in-house
 persona/preference text memory (`llm_memory`, in `memory_builder.py`). It wraps
 the *real* `mem0ai` library — we do NOT reimplement it:
 
-  - LLM provider  : `azure_openai`, deployment `gpt-5.5` (fact extraction +
-                    ADD/UPDATE/DELETE/NOOP decisions — mem0 owns those prompts).
-  - embedder      : `azure_openai`, deployment `text-embedding-3-large` (3072-d).
+  - LLM provider  : `openai` by default (`OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+                    `MEM0_LLM_MODEL`, default `gpt-5.5`); fact extraction +
+                    ADD/UPDATE/DELETE/NOOP decisions — mem0 owns those prompts.
+                    Uses `azure_openai` only if `AZURE_OPENAI_DEPLOYMENT_NAME` is
+                    explicitly set.
+  - embedder      : `openai` by default (`OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+                    `MEM0_EMBEDDING_MODEL`, `MEM0_EMBEDDING_DIMS`; default
+                    `text-embedding-3-large`, 3072-d). Uses `azure_openai` only if
+                    `AZURE_OPENAI_DEPLOYMENT_NAME_EMBED[DING]` is explicitly set.
   - vector store  : local on-disk `qdrant` namespaced per user under the run dir.
 
 Two correctness properties we add on top of the library:
@@ -101,38 +107,115 @@ def _azure_env() -> dict:
     }
 
 
-def _mem0_config(store_dir: Path, collection: str, llm_deployment: str) -> dict:
-    env = _azure_env()
-    missing = [k for k in ("key", "endpoint", "api_version") if not env[k]]
-    if missing:
-        raise RuntimeError(f"mem0 Azure config missing env: {missing}")
-    azure = lambda dep: {  # noqa: E731
-        "api_key": env["key"],
-        "azure_deployment": dep,
-        "azure_endpoint": env["endpoint"],
-        "api_version": env["api_version"],
-    }
-    return {
-        "version": "v1.1",
-        "llm": {
-            "provider": "azure_openai",
-            "config": {"model": llm_deployment, "azure_kwargs": azure(llm_deployment)},
-        },
-        "embedder": {
+def _use_azure_embedder() -> bool:
+    """Azure embeddings are used ONLY if an Azure embedding deployment env var is
+    explicitly set; otherwise the embedder defaults to the plain OpenAI API."""
+    return bool(
+        os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME_EMBED")
+        or os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME_EMBEDDING")
+    )
+
+
+def _embedder_config(env: dict) -> tuple[dict, int]:
+    """Return (mem0 embedder config, embedding dims).
+
+    Default (OpenAI-compatible): `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+    `MEM0_EMBEDDING_MODEL` (default `text-embedding-3-large`),
+    `MEM0_EMBEDDING_DIMS` (qdrant collection dims only, default 3072; set it to
+    the model's NATIVE output size, e.g. 4096 for qwen3_embedding_8b — it is NOT
+    sent to the embeddings API as `dimensions`).
+    """
+    dims = int(os.getenv("MEM0_EMBEDDING_DIMS") or EMBED_DIMS)
+    if _use_azure_embedder():
+        missing = [k for k in ("key", "endpoint", "api_version") if not env[k]]
+        if missing:
+            raise RuntimeError(f"mem0 Azure embedder config missing env: {missing}")
+        dep = env["embed_deployment"]
+        return {
             "provider": "azure_openai",
             "config": {
-                "model": env["embed_deployment"],
-                "embedding_dims": EMBED_DIMS,
-                "azure_kwargs": azure(env["embed_deployment"]),
+                "model": dep,
+                "embedding_dims": dims,
+                "azure_kwargs": {
+                    "api_key": env["key"],
+                    "azure_deployment": dep,
+                    "azure_endpoint": env["endpoint"],
+                    "api_version": env["api_version"],
+                },
             },
-        },
+        }, dims
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("mem0 OpenAI embedder config missing env: OPENAI_API_KEY")
+    cfg = {
+        "model": os.getenv("MEM0_EMBEDDING_MODEL") or "text-embedding-3-large",
+        "api_key": api_key,
+    }
+    # Never pass `embedding_dims` to the embedder: mem0 would forward it as the
+    # API `dimensions` param, which e.g. qwen3_embedding_8b rejects for its native
+    # 4096-d. `dims` only sizes the qdrant collection (embedding_model_dims).
+    base_url = os.getenv("OPENAI_BASE_URL")
+    if base_url:
+        cfg["openai_base_url"] = base_url
+    return {"provider": "openai", "config": cfg}, dims
+
+
+def _use_azure_llm() -> bool:
+    """Azure LLM is used ONLY if `AZURE_OPENAI_DEPLOYMENT_NAME` is explicitly set;
+    otherwise the LLM defaults to the plain OpenAI API."""
+    return bool(os.getenv("AZURE_OPENAI_DEPLOYMENT_NAME"))
+
+
+def _llm_config(env: dict, model: str | None) -> dict:
+    """Return the mem0 LLM config.
+
+    Default (OpenAI-compatible): `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
+    `MEM0_LLM_MODEL` (default `gpt-5.5`). An explicit `model` arg wins.
+    """
+    if _use_azure_llm():
+        missing = [k for k in ("key", "endpoint", "api_version") if not env[k]]
+        if missing:
+            raise RuntimeError(f"mem0 Azure LLM config missing env: {missing}")
+        dep = model or env["llm_deployment"]
+        return {
+            "provider": "azure_openai",
+            "config": {
+                "model": dep,
+                "azure_kwargs": {
+                    "api_key": env["key"],
+                    "azure_deployment": dep,
+                    "azure_endpoint": env["endpoint"],
+                    "api_version": env["api_version"],
+                },
+            },
+        }
+    api_key = os.getenv("OPENAI_API_KEY")
+    if not api_key:
+        raise RuntimeError("mem0 OpenAI LLM config missing env: OPENAI_API_KEY")
+    cfg = {
+        "model": model or os.getenv("MEM0_LLM_MODEL") or "gpt-5.5",
+        "api_key": api_key,
+    }
+    base_url = os.getenv("OPENAI_BASE_URL")
+    if base_url:
+        cfg["openai_base_url"] = base_url
+    return {"provider": "openai", "config": cfg}
+
+
+def _mem0_config(store_dir: Path, collection: str, llm_model: str | None = None) -> dict:
+    env = _azure_env()
+    embedder, dims = _embedder_config(env)
+    return {
+        "version": "v1.1",
+        "llm": _llm_config(env, llm_model),
+        "embedder": embedder,
         "vector_store": {
             "provider": "qdrant",
             "config": {
                 "collection_name": collection,
                 "path": str(store_dir),
                 "on_disk": True,
-                "embedding_model_dims": EMBED_DIMS,
+                "embedding_model_dims": dims,
             },
         },
         "custom_fact_extraction_prompt": None,  # use mem0 default + custom_instructions
@@ -156,9 +239,7 @@ class Mem0Backend:
         if fresh and self.store_dir.exists():
             shutil.rmtree(self.store_dir, ignore_errors=True)
         self.store_dir.mkdir(parents=True, exist_ok=True)
-        env = _azure_env()
-        cfg = _mem0_config(self.store_dir, f"u{self.user_id}",
-                           llm_deployment or env["llm_deployment"])
+        cfg = _mem0_config(self.store_dir, f"u{self.user_id}", llm_deployment)
         self.memory = Memory.from_config(cfg)
         self.build_stats = {"n_events": 0, "n_chunks": 0, "n_memories": 0}
 
