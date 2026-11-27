@@ -191,7 +191,8 @@ def _parse_args() -> argparse.Namespace:
                         "into an existing run_dir without touching anything "
                         "else (e.g. --task personal_qa_hallucination).")
     p.add_argument("--resume", action="store_true",
-                   help="Skip queries already present in {run_dir}/results.csv")
+                   help="Skip queries already present in {run_dir}/results.csv and "
+                        "reuse existing memory caches (Mem0 requires a complete store)")
     p.add_argument("--retry_failed", action="store_true",
                    help="Drop non-ok rows (error / failed_* / no_result) from "
                         "results.csv first, then re-run ONLY those failed/missing "
@@ -406,6 +407,18 @@ def _already_done(results_csv: Path) -> set[str]:
             if qid:
                 out.add(qid)
     return out
+
+
+def _previous_summary(run_dir: Path, args: argparse.Namespace) -> dict:
+    """Load matching costs and completion metadata without mixing experiments."""
+    try:
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        if any(summary.get(key) != getattr(args, key)
+               for key in ("user_id", "mode", "model", "history_scope")):
+            return {}
+        return summary
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
 
 
 def _rewrite_keep_ok(results_csv: Path, *, require_response: bool = False) -> tuple[int, int]:
@@ -897,12 +910,25 @@ def main() -> int:
         _annotate_history_scope(rows)
 
     done: set[str] = _already_done(results_csv) if args.resume else set()
+    done.intersection_update(r["query_id"] for r in rows)
+    needs_preparation = args.build_only or any(r["query_id"] not in done for r in rows)
+    previous_summary = _previous_summary(run_dir, args)
+    previous_totals = previous_summary.get("persona_totals", {}) if args.resume else {}
+    if not isinstance(previous_totals, dict):
+        previous_totals = {}
+    memory_store_completed_at = (previous_summary.get("memory_store_completed_at")
+                                 or previous_summary.get("generated_at"))
     print(f"[run_eval] user={args.user_id}  mode={args.mode}  rows={len(rows)}  "
           f"resume_skip={len(done)}  run_dir={run_dir}")
 
     # Shared dispatch objects
     bq = BackendQuery(args.backend_dir)
-    llm_client, judge_client = _build_llm_clients(args)
+    if needs_preparation:
+        llm_client, judge_client = _build_llm_clients(args)
+    else:
+        llm_client, judge_client = None, None
+        print("[run_eval] no pending queries: skipping model initialization and memory "
+              "preparation; refreshing summary from saved results.", flush=True)
     snapshot_cache = SnapshotCache(mode=args.mode)
 
     # Judge-replay: load {query_id: saved agent_response} from a prior run's
@@ -933,12 +959,13 @@ def main() -> int:
     # {T_test: memory} dict — no per-worker rebuild, O(events) build cost, honest
     # token accounting in one place.
     memory_checkpoints = None
-    memory_build_stats = None
-    if args.mode == "mem0" and not args.dry_run:
+    memory_build_stats = ({k: v for k, v in previous_totals.items()
+                           if k.startswith("memory_build_")} if not needs_preparation else None)
+    if args.mode == "mem0" and not args.dry_run and needs_preparation:
         # Real mem0ai store (Azure LLM + text-embedding-3-large + local qdrant),
         # built ONCE over all events < max(T_test). Per-query top-k retrieval is
         # time-masked via a `ts < T_test` filter. Runs in-process (workers=1).
-        from evaluation.mem0_backend import Mem0Backend
+        from evaluation.mem0_backend import Mem0Backend, Mem0ReuseError, validate_reusable_store
         boundaries = sorted({int(r["ts"]) for r in rows})
         t_max = (boundaries[-1] + 1) if boundaries else 0
         llm_dep = None if args.model in (None, "gpt-5.5") else args.model
@@ -946,14 +973,21 @@ def main() -> int:
         # disabled, so rebuilding (rm -rf + full re-ingest via Azure LLM +
         # embeddings) would be pure waste — retrieval only needs the vectors
         # already there from the original run.
-        reuse_store = (bool(args.replay_from) or args.reuse_mem0_store) and (run_dir / "mem0_store").exists()
+        reuse_store = (args.resume or bool(args.replay_from) or args.reuse_mem0_store) and (run_dir / "mem0_store").exists()
         if reuse_store:
+            try:
+                bstats = validate_reusable_store(
+                    run_dir, bq, args.user_id, t_max, llm_deployment=llm_dep,
+                    cfg={"builder_model": args.model, "chunk_k": args.memory_chunk_k},
+                )
+                memory_store_completed_at = bstats.get("completed_at") or memory_store_completed_at
+            except Mem0ReuseError as exc:
+                print(f"[run_eval] {exc}", file=sys.stderr, flush=True)
+                return 1
             print(f"[run_eval] mem0 mode: REUSING existing store at "
                   f"{run_dir / 'mem0_store'} (no rebuild)", flush=True)
             m0 = Mem0Backend(args.user_id, run_dir, llm_deployment=llm_dep,
                              token_cap=args.memory_token_cap, fresh=False)
-            bstats = {"n_events": 0, "n_chunks": 0, "n_memories": 0,
-                      "reused_store": True}
         else:
             print(f"[run_eval] mem0 mode: building real-mem0 store up to T={t_max} "
                   f"(LLM={llm_dep or 'MEM0_LLM_MODEL|AZURE_OPENAI_DEPLOYMENT_NAME'}, "
@@ -963,6 +997,7 @@ def main() -> int:
                              token_cap=args.memory_token_cap)
             bstats = m0.build(bq, t_max, {"builder_model": args.model,
                                           "chunk_k": args.memory_chunk_k})
+            memory_store_completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
         snapshot_cache.attach_mem0_backend(m0)
         memory_build_stats = {
             # The real mem0ai library makes its own Azure calls (not via QueryLLM),
@@ -977,7 +1012,7 @@ def main() -> int:
             "memory_build_memories": bstats.get("n_memories", 0),
         }
         print(f"[run_eval] mem0 store ready: {bstats}", flush=True)
-    elif args.mode == "llm_memory" and not args.dry_run:
+    elif args.mode == "llm_memory" and not args.dry_run and needs_preparation:
         from evaluation.memory_builder import (
             MemoryBuildError, build_checkpoints, default_memory_config, load_existing_checkpoints,
         )
@@ -1064,6 +1099,9 @@ def main() -> int:
               f"{memory_build_stats['memory_build_calls']} build calls, "
               f"{memory_build_stats['memory_build_input_tokens']:,}+"
               f"{memory_build_stats['memory_build_output_tokens']:,} build tokens", flush=True)
+        if not memory_build_stats["memory_build_calls"] and existing:
+            memory_build_stats.update({k: v for k, v in previous_totals.items()
+                                       if k.startswith("memory_build_")})
 
     if args.build_only:
         # Decoupled build phase: the ledger is now persisted under
@@ -1378,7 +1416,10 @@ def main() -> int:
     # the honest cost number under the implicit-cache layout. Only populated
     # when the answer client ran IN-PROCESS (--workers 1) — with a ProcessPool
     # the parent client's counters stay empty (workers hold their own).
-    api_cost = None
+    api_cost = ({k: v for k, v in previous_totals.items() if k.startswith("api_")}
+                or None) if not needs_preparation else None
+    if api_cost:
+        persona_totals.update(api_cost)
     try:
         if llm_client is not None and hasattr(llm_client, "get_usage_totals"):
             u = llm_client.get_usage_totals()
@@ -1414,6 +1455,8 @@ def main() -> int:
                 "model": args.model,
                 "history_scope": args.history_scope,
                 "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                **({"memory_store_completed_at": memory_store_completed_at}
+                   if args.mode == "mem0" and memory_store_completed_at else {}),
                 "n_queries_run": len(summary_rows),
                 "persona_totals": persona_totals,
                 "by_task": summary,
@@ -1437,11 +1480,11 @@ def main() -> int:
           f"{len(written_results)}, "
           f"errored={persona_totals['errored_rows']}/{len(written_results)}")
     if api_cost is not None:
-        print(f"[run_eval] API-billed: calls={api_cost['api_calls']}, "
-              f"input={api_cost['api_input_tokens']:,} "
-              f"(cached {api_cost['api_cached_input_tokens']:,} = "
-              f"{api_cost['api_cache_hit_rate']*100:.1f}%), "
-              f"output={api_cost['api_output_tokens']:,}, "
+        print(f"[run_eval] API-billed: calls={api_cost.get('api_calls', 0)}, "
+              f"input={api_cost.get('api_input_tokens', 0):,} "
+              f"(cached {api_cost.get('api_cached_input_tokens', 0):,} = "
+              f"{api_cost.get('api_cache_hit_rate', 0)*100:.1f}%), "
+              f"output={api_cost.get('api_output_tokens', 0):,}, "
               f"cost=${api_cost.get('api_cost_usd', float('nan')):.2f}")
     return 0
 

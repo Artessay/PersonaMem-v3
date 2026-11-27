@@ -38,10 +38,15 @@ a compact fact list capped at the same token budget as `llm_memory`.
 
 from __future__ import annotations
 
+import csv
+import datetime as dt
+import hashlib
+import json
 import os
 import shutil
 from functools import wraps
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 
 from evaluation.backend_query import BackendQuery
@@ -254,6 +259,123 @@ def _mem0_config(store_dir: Path, collection: str, llm_model: str | None = None)
     }
 
 
+class Mem0ReuseError(RuntimeError):
+    """An existing store cannot be safely reused; leave it intact."""
+
+
+def _cache_config(cfg: dict) -> dict:
+    """Persist only build-relevant settings, never API credentials."""
+    return {
+        "llm_provider": cfg["llm"]["provider"],
+        "llm_model": cfg["llm"]["config"]["model"],
+        "llm_max_tokens": cfg["llm"]["config"].get("max_tokens"),
+        "embedding_provider": cfg["embedder"]["provider"],
+        "embedding_model": cfg["embedder"]["config"]["model"],
+        "embedding_dims": cfg["vector_store"]["config"]["embedding_model_dims"],
+        "instructions": MEM0_CUSTOM_INSTRUCTIONS,
+    }
+
+
+def _chunk_config(cfg: dict) -> dict:
+    return {key: cfg[key] for key in ("chunk_k", "chunk_gap", "chunk_tok_budget")}
+
+
+def _event_digest(rows: list[dict]) -> str:
+    data = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def _write_build_state(store_dir: Path, state: dict) -> None:
+    target = store_dir / "build_state.json"
+    tmp_path = None
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=store_dir,
+                                prefix=".build_state.", suffix=".tmp", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            json.dump(state, tmp, ensure_ascii=False, indent=2)
+        tmp_path.replace(target)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def validate_reusable_store(run_dir, bq: BackendQuery, user_id: str, t_max: int,
+                            *, llm_deployment: str | None = None,
+                            cfg: dict | None = None) -> dict:
+    """Validate completion and compatibility without opening or deleting qdrant."""
+    run_dir = Path(run_dir)
+    store_dir = run_dir / "mem0_store"
+
+    def reject(reason: str) -> None:
+        raise Mem0ReuseError(
+            f"Cannot reuse {store_dir}: {reason}. The existing store was not deleted. "
+            "For a fresh build, use a new --run_dir; do not reuse an interrupted store."
+        )
+
+    if not (store_dir / "collection" / f"u{user_id}" / "storage.sqlite").is_file():
+        reject("the persisted memory database is missing")
+    state_path = store_dir / "build_state.json"
+    if state_path.exists():
+        try:
+            state = json.loads(state_path.read_text(encoding="utf-8"))
+            if state.get("version") != 1 or state.get("user_id") != str(user_id):
+                reject("invalid build metadata or different user")
+            if state.get("status") != "complete":
+                reject("memory construction is incomplete")
+            built_t_max = int(state["t_max"])
+            if built_t_max < int(t_max):
+                reject("the cached timeline does not cover the requested test moments")
+            settings = _mem0_config(store_dir, f"u{user_id}", llm_deployment)
+            if state["config"] != _cache_config(settings):
+                reject("the memory model or embedding settings changed")
+            build_cfg = {**default_memory_config(), **(cfg or {})}
+            if state["chunk_config"] != _chunk_config(build_cfg):
+                reject("the memory chunking settings changed")
+            rows = build_global_stream(bq, user_id, built_t_max)
+            if state["event_digest"] != _event_digest(rows):
+                reject("the source event history changed")
+            stats = state["stats"]
+            if (not isinstance(stats, dict)
+                    or any(not isinstance(stats.get(key), int) or stats[key] < 0
+                           for key in ("n_events", "n_chunks", "n_memories"))
+                    or stats["n_events"] != len(rows)):
+                reject("invalid build statistics")
+            completed_at = state.get("completed_at")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            reject(f"unreadable build metadata ({exc})")
+    else:
+        # Older runs have no completion marker. Only accept a finished summary
+        # newer than the store, with answered timestamps proving its coverage.
+        try:
+            summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+            if (summary.get("mode") != "mem0" or summary.get("user_id") != str(user_id)
+                    or summary.get("model") != (llm_deployment or "gpt-5.5")):
+                reject("legacy store has no matching completed-run summary")
+            generated = dt.datetime.fromisoformat(
+                summary.get("memory_store_completed_at") or summary["generated_at"])
+            if generated.tzinfo is None:
+                reject("legacy summary has no timezone")
+            databases = list(store_dir.glob("collection/*/storage.sqlite"))
+            if not databases or max(p.stat().st_mtime for p in databases) > generated.timestamp():
+                reject("legacy store was modified after its last completed run")
+            with (run_dir / "results.csv").open(encoding="utf-8") as fh:
+                answered = list(csv.DictReader(fh))
+            covered = max((int(r["ts"]) + 1 for r in answered), default=0)
+            if covered < int(t_max):
+                reject("legacy results cannot prove coverage of the requested timeline")
+            totals = summary["persona_totals"]
+            stats = {key: totals[f"memory_build_{name}"] for key, name in (
+                ("n_events", "events"), ("n_chunks", "chunks"), ("n_memories", "memories"))}
+            if stats["n_events"] != len(build_global_stream(bq, user_id, covered)):
+                reject("legacy source event count changed")
+            completed_at = generated.isoformat()
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            reject(f"legacy store completion cannot be verified ({exc})")
+        print("[run_eval] mem0: reusing a verified legacy completed store; "
+              "its original embedding settings and event contents were not recorded.", flush=True)
+    return {**stats, "reused_store": True, "completed_at": completed_at}
+
+
 class Mem0Backend:
     """Per-user real-mem0 store with monotonic, time-masked ingest + per-query
     top-k retrieval. Build once up to the max test moment, then retrieve at any
@@ -271,6 +393,7 @@ class Mem0Backend:
             shutil.rmtree(self.store_dir, ignore_errors=True)
         self.store_dir.mkdir(parents=True, exist_ok=True)
         cfg = _mem0_config(self.store_dir, f"u{self.user_id}", llm_deployment)
+        self._cache_config = _cache_config(cfg)
         self.memory = Memory.from_config(cfg)
         _guard_empty_llm_response(self.memory.llm)
         self.build_stats = {"n_events": 0, "n_chunks": 0, "n_memories": 0}
@@ -295,7 +418,14 @@ class Mem0Backend:
         cfg = {**default_memory_config(), **(cfg or {})}
         model = cfg.get("builder_model")
         rows = build_global_stream(bq, self.user_id, int(t_max))
-        self.build_stats["n_events"] = len(rows)
+        self.build_stats = {"n_events": len(rows), "n_chunks": 0, "n_memories": 0}
+        state = {
+            "version": 1, "user_id": self.user_id, "status": "building",
+            "t_max": int(t_max), "config": self._cache_config,
+            "chunk_config": _chunk_config(cfg), "event_digest": _event_digest(rows),
+            "stats": self.build_stats,
+        }
+        _write_build_state(self.store_dir, state)
         buffer: list[dict] = []
 
         def _flush() -> None:
@@ -307,6 +437,7 @@ class Mem0Backend:
                                   **{"user_id": self.user_id})
             self._reconcile_ts(res, chunk_ts)
             self.build_stats["n_chunks"] += 1
+            _write_build_state(self.store_dir, state)
             buffer.clear()
 
         for row in rows:
@@ -320,6 +451,9 @@ class Mem0Backend:
             self.build_stats["n_memories"] = len(items or [])
         except Exception:
             pass
+        state["status"] = "complete"
+        state["completed_at"] = dt.datetime.now(dt.timezone.utc).isoformat()
+        _write_build_state(self.store_dir, state)
         return self.build_stats
 
     # -- retrieve ----------------------------------------------------------

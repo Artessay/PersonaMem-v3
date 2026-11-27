@@ -10,7 +10,12 @@
 # Defaults:
 #   --model Qwen3.8-27B-astra
 #   --judge_model DeepSeek-V4.1-Flash-p5000
-#   --resume --retry_failed --retry_empty --prune_invalid
+#   --resume --retry_failed --retry_empty --prune_invalid --reuse_mem0_store
+#
+# Completed results, textual-memory checkpoints, and filesystem snapshots are
+# reused on resume. Mem0 reuses a verified completed store; a missing store is
+# built normally. Incomplete or incompatible Mem0 stores fail without deletion.
+# A run with no pending queries skips model and memory preparation entirely.
 #
 # All other args are passed through untouched. An explicit --model /
 # --judge_model / flag on the command line wins: the wrapper never injects a
@@ -26,7 +31,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 DEFAULT_MODEL="${WRAPPER_MODEL:-Qwen3.8-27B-astra}"
 DEFAULT_JUDGE="${WRAPPER_JUDGE_MODEL:-DeepSeek-V4.1-Flash-p5000}"
-DEFAULT_FLAGS="${WRAPPER_FLAGS---resume --retry_failed --retry_empty --prune_invalid}"
+DEFAULT_FLAGS="${WRAPPER_FLAGS---resume --retry_failed --retry_empty --prune_invalid --reuse_mem0_store}"
 
 # True when "$want" (either `--flag` or `--flag=value`) appears in "$@".
 has_arg() {

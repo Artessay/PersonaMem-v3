@@ -97,6 +97,26 @@ Evaluations also accept `--max_output_tokens`, `--judge_max_output_tokens`, and
 otherwise the shared environment/default budget. Agent CLI turn/cost budgets
 and the 4096-token injected-memory cap are separate and unchanged.
 
+For resumable runs with the standard Qwen/DeepSeek defaults, use the wrapper:
+
+```bash
+bash scripts/run_eval_wrapper.sh --user_id 115 --mode mem0 \
+    --run_dir results/llm_mem0_qwen38_27b/115
+```
+
+The wrapper defaults to `--resume --retry_failed --retry_empty --prune_invalid
+--reuse_mem0_store`: successful nonempty results are kept, and failed or empty
+rows are retried. Textual-memory checkpoints and existing filesystem snapshots
+are reused. If no queries remain, model initialization and memory preparation
+are skipped; only the summary is refreshed, retaining recorded build costs.
+Mem0 also reuses its store with plain `--resume`. New stores record completion,
+build settings, and an event-history digest in `mem0_store/build_state.json`.
+Incomplete or incompatible stores are preserved and rejected, not silently
+deleted or rebuilt. Legacy stores need a matching completed-run summary and
+timeline coverage; their original embedding settings cannot be fully verified.
+For an intentionally fresh experiment, use a new run directory and set
+`WRAPPER_FLAGS=""`. Mem0 does not support resuming a partially ingested store.
+
 Full matrix over a cohort of personas and modes:
 
 ```bash
