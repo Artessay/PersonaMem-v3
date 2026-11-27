@@ -536,34 +536,24 @@ class QueryLLM:
             return []
 
 
-    def _gemini_generate_with_retry(self, *, contents, config=None, max_retries=7):
-        """Gemini generate_content with backoff on 429 / RESOURCE_EXHAUSTED.
+    def _gemini_generate_with_retry(self, *, contents, config=None):
+        """Gemini generate_content with exponential backoff on 429 / RESOURCE_EXHAUSTED.
 
-        Gemini's rate limits are token-per-minute heavy and bursty (distinct from
-        Azure's). Under concurrency we hit transient 429s; rather than failing the
-        row, honor the server's "retry in Ns" hint (or exponential backoff) and
-        retry. Non-rate-limit errors re-raise immediately."""
-        import time as _t, re as _re
+        Rate limits wait 1s, 2s, ... 128s (honouring a longer "retry in Ns"
+        hint) before giving up. Non-rate-limit errors re-raise immediately."""
         if self.max_output_tokens:
             if config is None:
                 config = genai_types.GenerateContentConfig(max_output_tokens=self.max_output_tokens)
             else:
                 config = config.model_copy(update={"max_output_tokens": self.max_output_tokens})
-        for attempt in range(max_retries):
-            try:
-                kw = {"model": self.model, "contents": contents}
-                if config is not None:
-                    kw["config"] = config
-                return self.client.models.generate_content(**kw)
-            except Exception as e:
-                msg = str(e)
-                is_rl = ("429" in msg or "RESOURCE_EXHAUSTED" in msg
-                         or "exhausted" in msg.lower() or "rate limit" in msg.lower())
-                if not is_rl or attempt == max_retries - 1:
-                    raise
-                m = _re.search(r"retry in ([\d.]+)s", msg)
-                delay = float(m.group(1)) if m else min(2 ** attempt * 2, 45)
-                _t.sleep(delay + attempt * 0.75)
+        kw = {"model": self.model, "contents": contents}
+        if config is not None:
+            kw["config"] = config
+        return utils.retry_on_rate_limit(
+            lambda: self.client.models.generate_content(**kw),
+            label=f"QueryLLM model={self.model}",
+            is_rate_limit=lambda e: utils.is_rate_limit_error(e) or "exhausted" in str(e).lower(),
+        )
 
     def _create_with_deadline(self, openai_kwargs, deadline_s=200.0):
         """Wall-clock HARD deadline around chat.completions.create.
@@ -597,21 +587,27 @@ class QueryLLM:
             raise val
         return val
 
-    def _openai_create_with_retry(self, openai_kwargs, max_retries=8, max_timeout_retries=None,
-                                  *, require_content=False):
-        """Bounded retries for rate limits, transport errors and invalid responses.
+    def _openai_create_with_retry(self, openai_kwargs, max_timeout_retries=None,
+                                  *, require_content=False, rate_limit_backoff=None):
+        """Retry rate limits, transport errors and invalid responses.
 
-        `max_retries` is the total attempt limit; `max_timeout_retries` bounds
-        additional transient-error attempts independently of rate-limit retries.
-        Permanent errors re-raise immediately, except unsupported temperature.
+        Rate limits (HTTP 429, "concurrent or qps limit exceeded") pause and
+        retry on the exponential schedule `utils.RATE_LIMIT_BACKOFF_S`
+        (1s, 2s, ... 128s); only when every one of those retries is still rate
+        limited is the error final. `max_timeout_retries` bounds the separate
+        budget for timeouts / connection / 5xx / empty-or-truncated output.
+        Permanent errors re-raise immediately, except unsupported temperature
+        (dropped once, without sleeping).
         """
-        import time as _t, re as _re
+        import time as _t
         if max_timeout_retries is None:
             max_timeout_retries = self.max_timeout_retries
-        if max_retries < 1 or max_timeout_retries < 0:
-            raise ValueError("retry limits must allow at least one attempt")
+        if max_timeout_retries < 0:
+            raise ValueError("max_timeout_retries must be non-negative")
+        backoff = utils.RATE_LIMIT_BACKOFF_S if rate_limit_backoff is None else tuple(rate_limit_backoff)
         timeout_retries = 0
-        for attempt in range(max_retries):
+        rate_limit_retries = 0
+        while True:
             started = _t.monotonic()
             try:
                 response = self._create_with_deadline(
@@ -622,22 +618,28 @@ class QueryLLM:
                     self._validate_openai_content(content, details)
                 return response
             except Exception as e:
-                msg = str(e)
-                low = msg.lower()
-                if attempt == max_retries - 1:
-                    raise
-                # Deployment rejects a non-default temperature → drop it and retry
+                low = str(e).lower()
+                # Deployment rejects a non-default temperature -> drop it and retry
                 # once (does not consume a backoff sleep).
                 if not isinstance(e, LLMResponseError) and "temperature" in low and "temperature" in openai_kwargs:
                     openai_kwargs.pop("temperature", None)
                     continue
-                status = getattr(e, "status_code", None)
-                is_rl = not isinstance(e, LLMResponseError) and (
-                    status == 429 or "429" in msg or "too many requests" in low
-                    or "rate limit" in low or "rate_limit" in low)
-                etype = type(e).__name__
                 if isinstance(e, LLMResponseError) and not e.retryable:
                     raise
+                status = getattr(e, "status_code", None)
+                etype = type(e).__name__
+                is_rl = not isinstance(e, LLMResponseError) and utils.is_rate_limit_error(e)
+                if is_rl:
+                    if rate_limit_retries >= len(backoff):
+                        print(f"[QueryLLM] model={self.model} still rate limited after "
+                              f"{rate_limit_retries} backoff retries; giving up", flush=True)
+                        raise
+                    delay = utils.rate_limit_delay(e, rate_limit_retries, backoff)
+                    rate_limit_retries += 1
+                    print(f"[QueryLLM] model={self.model} rate limited ({etype}: {str(e)[:200]}); "
+                          f"retry {rate_limit_retries}/{len(backoff)} in {delay:g}s", flush=True)
+                    _t.sleep(delay)
+                    continue
                 is_transient = (isinstance(e, (APIConnectionError, TimeoutError, LLMResponseError))
                                 or status == 408
                                 or (isinstance(status, int) and 500 <= status < 600)
@@ -646,26 +648,20 @@ class QueryLLM:
                                 or "deadline" in low
                                 or etype in ("APITimeoutError", "APIConnectionError",
                                              "TimeoutError"))
-                if is_transient and not is_rl:
-                    timeout_retries += 1
-                    if timeout_retries > max_timeout_retries:
-                        raise
-                    delay = min(2 ** timeout_retries, 30)
-                    print(f"[QueryLLM] model={self.model} {etype} after "
-                          f"{_t.monotonic() - started:.1f}s; transient retry "
-                          f"{timeout_retries}/{max_timeout_retries} in {delay}s "
-                          f"(request_timeout={self.request_timeout_s:g}s, "
-                          f"hard_deadline={self.request_deadline_s:g}s)", flush=True)
-                    if isinstance(e, LLMResponseError):
-                        print(f"[QueryLLM] {e}", flush=True)
-                    _t.sleep(delay)
-                    continue
-                if not is_rl or attempt == max_retries - 1:
+                if not is_transient:
                     raise
-                m = (_re.search(r"retry[- ]after[\"': ]+([\d.]+)", low)
-                     or _re.search(r"retry in ([\d.]+)s", low))
-                delay = float(m.group(1)) if m else min(2 ** attempt * 2, 60)
-                _t.sleep(delay + attempt * 0.75)
+                timeout_retries += 1
+                if timeout_retries > max_timeout_retries:
+                    raise
+                delay = min(2 ** timeout_retries, 30)
+                print(f"[QueryLLM] model={self.model} {etype} after "
+                      f"{_t.monotonic() - started:.1f}s; transient retry "
+                      f"{timeout_retries}/{max_timeout_retries} in {delay}s "
+                      f"(request_timeout={self.request_timeout_s:g}s, "
+                      f"hard_deadline={self.request_deadline_s:g}s)", flush=True)
+                if isinstance(e, LLMResponseError):
+                    print(f"[QueryLLM] {e}", flush=True)
+                _t.sleep(delay)
 
     # @timeout_decorator.timeout(60, timeout_exception=TimeoutError)  # Set timeout to 60 seconds
     def query_llm(self, prompt, use_history=False, image=None, image_path=None, verbose=False, thread_id=None, temperature=None):
@@ -857,7 +853,9 @@ class QueryLLM:
                 }
                 if temperature is not None:
                     _claude_kwargs["temperature"] = temperature
-                response = self.client.messages.create(**_claude_kwargs)
+                response = utils.retry_on_rate_limit(
+                    lambda: self.client.messages.create(**_claude_kwargs),
+                    label=f"QueryLLM model={self.model}")
 
                 # Log cache usage stats
                 usage = response.usage

@@ -144,6 +144,62 @@ class RunEvalResumeTests(unittest.TestCase):
         backend.assert_not_called()
         self.assertEqual(sentinel.read_text(), "preserve me")
 
+    def write_unfinished_mem0_state(self):
+        store = self.run_dir / "mem0_store"
+        store.mkdir()
+        (store / "build_state.json").write_text(json.dumps({"status": "building", "resumable": True}))
+
+    def run_unfinished_mem0(self, plan, build_error=None):
+        self.write_results(count=1)
+        self.write_unfinished_mem0_state()
+        with patch.object(run_eval, "_build_llm_clients", return_value=(None, None)), \
+                patch.object(run_eval, "dispatch_single", return_value={"agent_response": "new answer"}), \
+                patch("evaluation.mem0_backend.plan_resume", return_value=plan), \
+                patch("evaluation.mem0_backend.validate_reusable_store",
+                      side_effect=AssertionError("unfinished store validated")), \
+                patch("evaluation.mem0_backend.Mem0Backend") as backend:
+            backend.return_value.build.side_effect = build_error
+            backend.return_value.build.return_value = {"n_events": 5, "n_chunks": 2, "n_memories": 3}
+            code, output = self.run_main("mem0")
+        return code, output, backend
+
+    @staticmethod
+    def resume_plan(**overrides):
+        from evaluation.mem0_backend import ResumePlan
+        return ResumePlan(**{"t_max": 500, "completed_chunks": 8, "context_messages": [],
+                             "legacy": False, "chunk_timestamps": [100] * 8, **overrides})
+
+    def test_unfinished_mem0_store_is_resumed_from_its_checkpoint(self):
+        plan = self.resume_plan()
+        code, output, backend = self.run_unfinished_mem0((plan, ""))
+        self.assertEqual(code, 0)
+        self.assertIn("RESUMING unfinished store", output)
+        self.assertIn("reusing 8 finished chunks", output)
+        self.assertFalse(backend.call_args.kwargs["fresh"])
+        self.assertEqual(backend.return_value.build.call_args.args[1], 500)
+        self.assertIs(backend.return_value.build.call_args.kwargs["resume"], plan)
+
+    def test_legacy_unfinished_mem0_store_is_resumed_and_labelled(self):
+        plan = self.resume_plan(legacy=True, completed_chunks=2, chunk_timestamps=[100, 200])
+        code, output, backend = self.run_unfinished_mem0((plan, ""))
+        self.assertEqual(code, 0)
+        self.assertIn("reusing 2 finished chunks, legacy store", output)
+        self.assertFalse(backend.call_args.kwargs["fresh"])
+
+    def test_incompatible_unfinished_mem0_store_is_rebuilt(self):
+        code, output, backend = self.run_unfinished_mem0((None, "the source event history changed"))
+        self.assertEqual(code, 0)
+        self.assertIn("discarding unfinished store (the source event history changed)", output)
+        self.assertTrue(backend.call_args.kwargs["fresh"])
+        self.assertFalse(backend.return_value.build.call_args.kwargs["resume"])
+
+    def test_mem0_build_failure_exits_cleanly_for_a_later_resume(self):
+        code, output, _ = self.run_unfinished_mem0(
+            (self.resume_plan(), ""), build_error=RuntimeError("chunk 3/9 failed; rerun with --resume"))
+        self.assertEqual(code, 1)
+        self.assertIn("mem0 build failed", output)
+        self.assertNotIn("Traceback", output)
+
     def test_existing_filesystem_snapshot_is_reused_without_reading_backend(self):
         snapshot_root = self.root / "snapshots"
         snapshot = snapshot_root / "115" / "T_100"

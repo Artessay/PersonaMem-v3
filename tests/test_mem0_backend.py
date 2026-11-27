@@ -3,10 +3,12 @@
 Run: python -m unittest discover -s tests -p test_mem0_backend.py -v
 """
 
+import io
 import os
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -18,6 +20,7 @@ from evaluation.mem0_backend import (
     _azure_env,
     _embedder_config,
     _guard_empty_llm_response,
+    _install_api_retries,
     _llm_config,
     _mem0_config,
 )
@@ -177,6 +180,41 @@ class Mem0ResponseGuardTests(unittest.TestCase):
         _guard_empty_llm_response(llm)
         with self.assertRaisesRegex(ValueError, "provider unavailable"):
             llm.generate_response(messages=[])
+
+
+class Mem0ApiRetryTests(unittest.TestCase):
+    def _memory(self, llm_effects, embed_effects=()):
+        llm = SimpleNamespace(generate_response=Mock(side_effect=list(llm_effects)))
+        embedder = SimpleNamespace(embed=Mock(side_effect=list(embed_effects)),
+                                   embed_batch=Mock(return_value=[[0.0]]))
+        return SimpleNamespace(llm=llm, embedding_model=embedder)
+
+    def test_rate_limited_llm_backs_off_then_succeeds(self):
+        error = RuntimeError("Error code: 429 - concurrent or qps limit exceeded")
+        memory, failures = self._memory([error] * 8 + ['{"memory": []}']), []
+        _install_api_retries(memory, failures)
+        with patch("data_preparation.utils.time.sleep") as sleep, redirect_stdout(io.StringIO()):
+            self.assertEqual(memory.llm.generate_response(messages=[]), '{"memory": []}')
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4, 8, 16, 32, 64, 128])
+        self.assertEqual(failures, [])
+
+    def test_exhausted_embedding_retries_are_recorded_for_rollback(self):
+        error = RuntimeError("429 too many requests")
+        memory, failures = self._memory([], [error] * 9), []
+        _install_api_retries(memory, failures)
+        with patch("data_preparation.utils.time.sleep"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "too many requests"):
+                memory.embedding_model.embed("text", "add")
+        self.assertEqual(memory.embedding_model.embed.__wrapped__.call_count, 9)
+        self.assertEqual(len(failures), 1)
+
+    def test_permanent_error_is_not_retried(self):
+        memory, failures = self._memory([ValueError("401 invalid key")]), []
+        _install_api_retries(memory, failures)
+        with patch("data_preparation.utils.time.sleep") as sleep:
+            with self.assertRaises(ValueError):
+                memory.llm.generate_response(messages=[])
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

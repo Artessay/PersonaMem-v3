@@ -116,11 +116,28 @@ are reused. If no queries remain, model initialization and memory preparation
 are skipped; only the summary is refreshed, retaining recorded build costs.
 Mem0 also reuses its store with plain `--resume`. New stores record completion,
 build settings, and an event-history digest in `mem0_store/build_state.json`.
-Incomplete or incompatible stores are preserved and rejected, not silently
+Completed but incompatible stores are preserved and rejected, not silently
 deleted or rebuilt. Legacy stores need a matching completed-run summary and
 timeline coverage; their original embedding settings cannot be fully verified.
 For an intentionally fresh experiment, use a new run directory and set
-`WRAPPER_FLAGS=""`. Mem0 does not support resuming a partially ingested store.
+`WRAPPER_FLAGS=""`.
+
+Mem0 ingestion is checkpointed per chunk. Each memory is tagged with the chunk
+that wrote it. If a chunk fails, its memories, entity links, history rows and
+extraction context are rolled back before the run exits. `--resume` then
+continues from the last completed chunk, first cleaning up any chunk a hard kill
+left behind. Finished chunks are always reused, including in stores written
+before per-chunk checkpoints existed: their progress comes from
+`stats.n_chunks`, and each memory's timestamp identifies the chunk that wrote it
+(verified against the deterministic chunk plan, then tagged for future resumes).
+A chunk whose timestamp cannot be distinguished from its neighbour's is redone.
+Only an unfinished store with different settings, chunking, or source events is
+rebuilt from scratch.
+
+Rate limits (HTTP 429, `concurrent or qps limit exceeded`) are waited out with
+exponential backoff — 1, 2, 4, 8, 16, 32, 64, 128 seconds (a longer server
+`retry-after` hint is honoured) — for answer, judge, textual-memory and mem0
+LLM/embedding calls. The error is final only after all 8 retries fail.
 
 Full matrix over a cohort of personas and modes:
 

@@ -45,9 +45,15 @@ import json
 import os
 import shutil
 from functools import wraps
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from data_preparation.utils import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from data_preparation.utils import (
+    DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+    is_rate_limit_error,
+    resolve_max_output_tokens,
+    retry_on_rate_limit,
+)
 
 from evaluation.backend_query import BackendQuery
 from evaluation.inference_utils import count_tokens
@@ -74,6 +80,11 @@ MEM0_CUSTOM_INSTRUCTIONS = (
 
 EMBED_DIMS = 4096  # qwen3_embedding_8b
 DEFAULT_MEM0_LLM_MAX_OUTPUT_TOKENS = DEFAULT_LLM_MAX_OUTPUT_TOKENS
+# Payload key stamped on every memory with the index of the chunk that wrote it,
+# so a failed or interrupted chunk can be removed exactly before it is retried.
+CHUNK_KEY = "build_chunk"
+# mem0 feeds the last 10 stored messages of the session into each extraction.
+CONTEXT_MESSAGES = 10
 
 _PATCHED = False
 
@@ -239,6 +250,50 @@ def _guard_empty_llm_response(llm) -> None:
     llm.generate_response = checked_generate
 
 
+def _is_retryable_api_error(exc: BaseException) -> bool:
+    """Rate limits plus transient transport / 5xx errors (the SDK's own
+    retries are disabled so the backoff schedule below is the only one)."""
+    if is_rate_limit_error(exc):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status == 408 or (isinstance(status, int) and 500 <= status < 600):
+        return True
+    name = type(exc).__name__
+    return name in ("APIConnectionError", "APITimeoutError", "TimeoutError", "InternalServerError")
+
+
+def _install_api_retries(memory, failures: list) -> None:
+    """Back off and retry mem0's LLM and embedding calls (1s, 2s, ... 128s).
+
+    mem0 swallows some embedding errors (the fact is silently dropped), so every
+    call that still fails after the last retry is also recorded in `failures`;
+    the build treats a non-empty list as a failed chunk and rolls it back."""
+
+    def wrap(owner, name, label):
+        fn = getattr(owner, name, None)
+        if fn is None:
+            return
+
+        @wraps(fn)
+        def wrapped(*args, **kwargs):
+            try:
+                return retry_on_rate_limit(lambda: fn(*args, **kwargs), label=label,
+                                           is_rate_limit=_is_retryable_api_error)
+            except Exception as exc:
+                failures.append(f"{label}.{name}: {type(exc).__name__}: {exc}")
+                raise
+
+        setattr(owner, name, wrapped)
+
+    for component, label in ((memory.llm, "mem0 LLM"), (memory.embedding_model, "mem0 embedder")):
+        client = getattr(component, "client", None)
+        if hasattr(client, "with_options"):
+            component.client = client.with_options(max_retries=0)
+    wrap(memory.llm, "generate_response", "mem0 LLM")
+    wrap(memory.embedding_model, "embed", "mem0 embedder")
+    wrap(memory.embedding_model, "embed_batch", "mem0 embedder")
+
+
 def _mem0_config(store_dir: Path, collection: str, llm_model: str | None = None) -> dict:
     env = _azure_env()
     embedder, dims = _embedder_config(env)
@@ -257,6 +312,9 @@ def _mem0_config(store_dir: Path, collection: str, llm_model: str | None = None)
         },
         "custom_fact_extraction_prompt": None,  # use mem0 default + custom_instructions
         "custom_instructions": MEM0_CUSTOM_INSTRUCTIONS,
+        # Per-store history/messages DB (mem0 defaults to one global ~/.mem0 file,
+        # which leaks extraction context between users and between rebuilds).
+        "history_db_path": str(store_dir / "history.db"),
     }
 
 
@@ -284,6 +342,116 @@ def _chunk_config(cfg: dict) -> dict:
 def _event_digest(rows: list[dict]) -> str:
     data = json.dumps(rows, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def _plan_chunks(rows: list[dict], cfg: dict, model: str | None) -> list[list[dict]]:
+    """Split the event stream into the deterministic ingest chunks."""
+    chunks: list[list[dict]] = []
+    buffer: list[dict] = []
+    for row in rows:
+        buffer.append(row)
+        if _should_close_chunk(buffer, cfg, model):
+            chunks.append(buffer)
+            buffer = []
+    if buffer:
+        chunks.append(buffer)
+    return chunks
+
+
+def read_build_state(run_dir) -> dict | None:
+    """The store's build_state.json, or None when absent/unreadable."""
+    try:
+        return json.loads((Path(run_dir) / "mem0_store" / "build_state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+@dataclass
+class ResumePlan:
+    """Where an interrupted build continues: chunks `0..completed_chunks-1` are
+    already in the store and are reused; only the rest is (re)built."""
+
+    t_max: int                    # recorded timeline: keeps the chunks identical
+    completed_chunks: int
+    context_messages: list[dict]  # mem0's extraction context after the last chunk
+    legacy: bool                  # written before per-chunk checkpoints existed
+    chunk_timestamps: list[int]   # max event time of each reused chunk
+
+
+def _legacy_chunk_timestamps(chunks: list[list[dict]]) -> list[int]:
+    return [max(int(c.get("t") or 0) for c in chunk) for chunk in chunks]
+
+
+def _distinguishable_prefix(timestamps: list[int], done: int) -> int:
+    """How many completed chunks can be matched to stored memories by their `ts`.
+
+    Legacy memories carry only the timestamp of the chunk that wrote them, so a
+    chunk is reusable only while its timestamp is unique among its neighbours;
+    the first ambiguous chunk is rebuilt (its memories are purged first)."""
+    keep = 0
+    for i in range(min(done, len(timestamps))):
+        if i and timestamps[i] <= timestamps[i - 1]:
+            break
+        if i + 1 < len(timestamps) and timestamps[i] == timestamps[i + 1]:
+            break
+        keep = i + 1
+    return keep
+
+
+def plan_resume(run_dir, bq: BackendQuery, user_id: str, t_max: int, *,
+                llm_deployment: str | None = None, cfg: dict | None = None
+                ) -> tuple[ResumePlan | None, str]:
+    """Decide whether an INCOMPLETE store can continue from its finished chunks.
+
+    Completed chunks are always reused, including stores written before
+    per-chunk checkpoints existed (their progress is `stats.n_chunks` and each
+    memory's `ts` identifies the chunk, which is verified against the
+    deterministic chunk plan). Returns `(plan, "")` when the build can continue,
+    else `(None, reason)` — the caller then rebuilds the store from scratch."""
+    store_dir = Path(run_dir) / "mem0_store"
+    state = read_build_state(run_dir)
+    if state is None:
+        return None, "build metadata is missing or unreadable"
+    try:
+        if state.get("version") != 1 or state.get("user_id") != str(user_id):
+            return None, "invalid build metadata or different user"
+        built_t_max = int(state["t_max"])
+        if built_t_max < int(t_max):
+            return None, "its planned timeline does not cover the requested test moments"
+        if state["config"] != _cache_config(_mem0_config(store_dir, f"u{user_id}", llm_deployment)):
+            return None, "the memory model or embedding settings changed"
+        build_cfg = {**default_memory_config(), **(cfg or {})}
+        if state["chunk_config"] != _chunk_config(build_cfg):
+            return None, "the memory chunking settings changed"
+        rows = build_global_stream(bq, user_id, built_t_max)
+        if state["event_digest"] != _event_digest(rows):
+            return None, "the source event history changed"
+        chunks = _plan_chunks(rows, build_cfg, build_cfg.get("builder_model"))
+        timestamps = _legacy_chunk_timestamps(chunks)
+        legacy = not state.get("resumable")
+        if legacy:
+            done = state["stats"]["n_chunks"]
+            context: list[dict] = []
+        else:
+            done = state["completed_chunks"]
+            context = state["context_messages"]
+            if not isinstance(context, list) or state["n_chunks_total"] != len(chunks):
+                return None, "invalid chunk progress"
+        if not isinstance(done, int) or not 0 <= done <= len(chunks):
+            return None, "invalid chunk progress"
+    except (KeyError, TypeError, ValueError) as exc:
+        return None, f"unreadable build metadata ({exc})"
+
+    if legacy:
+        done = _distinguishable_prefix(timestamps, done)
+        if done:
+            # mem0 stores one message per event of the chunk it last ingested.
+            last = chunks[done - 1][-CONTEXT_MESSAGES:]
+            context = [{"role": "user", "content": _render_event_line(c), "name": None,
+                        "created_at": f"1970-01-01T00:00:{i:02d}+00:00"}
+                       for i, c in enumerate(last)]
+    return ResumePlan(t_max=built_t_max, completed_chunks=done, context_messages=context,
+                      legacy=legacy, chunk_timestamps=timestamps[:done]), ""
 
 
 def _write_build_state(store_dir: Path, state: dict) -> None:
@@ -396,56 +564,205 @@ class Mem0Backend:
         cfg = _mem0_config(self.store_dir, f"u{self.user_id}", llm_deployment)
         self._cache_config = _cache_config(cfg)
         self.memory = Memory.from_config(cfg)
+        self._api_failures: list[str] = []
+        _install_api_retries(self.memory, self._api_failures)
         _guard_empty_llm_response(self.memory.llm)
         self.build_stats = {"n_events": 0, "n_chunks": 0, "n_memories": 0}
 
     # -- build -------------------------------------------------------------
     def _reconcile_ts(self, add_result: dict, chunk_ts: int) -> None:
         """Force every memory the add touched to carry `chunk_ts` so a memory's
-        timestamp is always the latest event that informed it (no leak)."""
+        timestamp is always the latest event that informed it (no leak). A
+        failure here fails the chunk (it is rolled back and retried)."""
         results = (add_result or {}).get("results", []) if isinstance(add_result, dict) else []
         for r in results:
             mid = r.get("id")
-            if not mid:
-                continue
-            try:
+            if mid:
                 self.memory.vector_store.update(vector_id=mid, payload={"ts": int(chunk_ts)})
-            except Exception:
-                pass  # ADD already stamped with chunk_ts; UPDATE drift is rare
 
-    def build(self, bq: BackendQuery, t_max: int, cfg: dict | None = None) -> dict:
+    @property
+    def _session_scope(self) -> str:
+        try:
+            from mem0.memory.main import _build_session_scope
+            return _build_session_scope({"user_id": self.user_id})
+        except ImportError:
+            return f"user_id={self.user_id}"
+
+    def _context_snapshot(self) -> list[dict]:
+        """mem0's rolling extraction context (last stored messages) after a chunk."""
+        return self.memory.db.get_last_messages(self._session_scope, limit=CONTEXT_MESSAGES)
+
+    @staticmethod
+    def _rows(listed) -> list:
+        if isinstance(listed, tuple):
+            listed = listed[0]
+        return list(listed or [])
+
+    def _matching_ids(self, *filters) -> set[str]:
+        """Ids of every memory matching ANY of `filters` (filters are ANDed)."""
+        ids: set[str] = set()
+        for flt in filters:
+            ids.update(str(p.id) for p in self._rows(
+                self.memory.vector_store.list(filters=flt, top_k=1_000_000)))
+        return ids
+
+    def _purge(self, removed: set[str], context_messages: list[dict]) -> int:
+        """Delete `removed` memories with their history rows; drop entities only
+        they created (and unlink them from older entities); restore the extraction
+        context saved after the last completed chunk. Returns the number removed."""
+        import uuid
+
+        vs = self.memory.vector_store
+        for point_id in removed:
+            vs.delete(vector_id=point_id)
+        if removed:
+            entities = self.memory.entity_store
+            for ent in self._rows(entities.list(filters={"user_id": self.user_id}, top_k=1_000_000)):
+                payload = dict(ent.payload or {})
+                linked = {str(m) for m in payload.get("linked_memory_ids", [])}
+                if not linked & removed:
+                    continue
+                keep = sorted(linked - removed)
+                if keep:
+                    payload["linked_memory_ids"] = keep
+                    entities.update(vector_id=ent.id, payload=payload)
+                else:
+                    entities.delete(vector_id=ent.id)
+        db = self.memory.db
+        with db._lock:
+            conn = db.connection
+            if conn.in_transaction:
+                conn.commit()
+            conn.execute("BEGIN")
+            try:
+                if removed:
+                    conn.executemany("DELETE FROM history WHERE memory_id = ?", [(m,) for m in removed])
+                conn.execute("DELETE FROM messages WHERE session_scope = ?", (self._session_scope,))
+                conn.executemany(
+                    "INSERT INTO messages (id, session_scope, role, content, name, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    [(str(uuid.uuid4()), self._session_scope, m.get("role"), m.get("content"),
+                      m.get("name"), m.get("created_at")) for m in context_messages],
+                )
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+        return len(removed)
+
+    def _rollback_to(self, chunk_index: int, context_messages: list[dict]) -> int:
+        """Remove everything written by chunks >= `chunk_index`."""
+        return self._purge(
+            self._matching_ids({"user_id": self.user_id, CHUNK_KEY: {"gte": int(chunk_index)}}),
+            context_messages)
+
+    def _adopt_legacy(self, plan: ResumePlan, chunks: list[list[dict]]) -> int:
+        """Continue a store written before per-chunk checkpoints existed.
+
+        Its finished chunks are reused: memories of an unfinished chunk are
+        removed (identified by their timestamp, which is later than the last
+        completed chunk's), and the kept memories are tagged with the chunk that
+        wrote them so this and every later resume can roll back precisely."""
+        done = plan.completed_chunks
+        filters = [{"user_id": self.user_id, CHUNK_KEY: {"gte": done}}]
+        if done:
+            filters.append({"user_id": self.user_id, "ts": {"gt": plan.chunk_timestamps[-1]}})
+        else:
+            filters.append({"user_id": self.user_id})
+        removed = self._purge(self._matching_ids(*filters), plan.context_messages)
+        if done:
+            by_ts: dict[int, list[str]] = {}
+            for point in self._rows(self.memory.vector_store.list(
+                    filters={"user_id": self.user_id}, top_k=1_000_000)):
+                by_ts.setdefault(int((point.payload or {}).get("ts") or -1), []).append(str(point.id))
+            for index, chunk_ts in enumerate(plan.chunk_timestamps):
+                for point_id in by_ts.get(chunk_ts, []):
+                    self.memory.vector_store.update(vector_id=point_id, payload={CHUNK_KEY: index})
+        return removed
+
+    def _resume_plan_from_state(self, chunks: list[list[dict]]) -> ResumePlan:
+        """Resume plan for a store already written with per-chunk checkpoints."""
+        previous = read_build_state(self.store_dir.parent) or {}
+        if (previous.get("status") != "building" or not previous.get("resumable")
+                or previous.get("n_chunks_total") != len(chunks)):
+            raise Mem0ReuseError(
+                f"Cannot resume {self.store_dir}: the chunk checkpoints are missing or changed.")
+        done = int(previous["completed_chunks"])
+        return ResumePlan(t_max=int(previous["t_max"]), completed_chunks=done,
+                          context_messages=list(previous["context_messages"]),
+                          legacy=False,
+                          chunk_timestamps=_legacy_chunk_timestamps(chunks)[:done])
+
+    def _ingest_chunk(self, index: int, buffer: list[dict]) -> None:
+        chunk_ts = max(int(c.get("t") or 0) for c in buffer)
+        messages = [{"role": "user", "content": _render_event_line(c)} for c in buffer]
+        self._api_failures.clear()
+        res = self.memory.add(messages, metadata={"ts": chunk_ts, CHUNK_KEY: int(index)},
+                              infer=True, **{"user_id": self.user_id})
+        if self._api_failures:
+            raise RuntimeError(f"mem0 API call failed inside add() after all retries "
+                               f"(the fact would be silently dropped): {self._api_failures[0]}")
+        self._reconcile_ts(res, chunk_ts)
+
+    def build(self, bq: BackendQuery, t_max: int, cfg: dict | None = None, *,
+              resume: bool | ResumePlan = False) -> dict:
         """Ingest every cross-app event with `source_timestamp < t_max`, in
-        ascending time, chunked like the `llm_memory` builder (fairness)."""
+        ascending time, chunked like the `llm_memory` builder (fairness).
+
+        Each chunk is a checkpoint: progress and mem0's extraction context are
+        persisted after it completes. A failing chunk is rolled back before the
+        error propagates, so the store always equals "chunks 0..k-1 done"; with
+        `resume` (store opened with fresh=False, see `plan_resume`) cleans up the
+        interrupted chunk and continues at chunk k, reusing chunks 0..k-1."""
         cfg = {**default_memory_config(), **(cfg or {})}
         model = cfg.get("builder_model")
         rows = build_global_stream(bq, self.user_id, int(t_max))
+        chunks = _plan_chunks(rows, cfg, model)
         self.build_stats = {"n_events": len(rows), "n_chunks": 0, "n_memories": 0}
         state = {
-            "version": 1, "user_id": self.user_id, "status": "building",
+            "version": 1, "user_id": self.user_id, "status": "building", "resumable": True,
             "t_max": int(t_max), "config": self._cache_config,
             "chunk_config": _chunk_config(cfg), "event_digest": _event_digest(rows),
+            "n_chunks_total": len(chunks), "completed_chunks": 0, "context_messages": [],
             "stats": self.build_stats,
         }
+        if resume:
+            plan = resume if isinstance(resume, ResumePlan) else self._resume_plan_from_state(chunks)
+            if plan.t_max != int(t_max):
+                raise Mem0ReuseError(f"Cannot resume {self.store_dir}: the planned timeline changed.")
+            state["completed_chunks"] = plan.completed_chunks
+            state["context_messages"] = list(plan.context_messages)
+            self.build_stats["n_chunks"] = plan.completed_chunks
+            dropped = (self._adopt_legacy(plan, chunks) if plan.legacy
+                       else self._rollback_to(plan.completed_chunks, plan.context_messages))
+            print(f"[mem0] user={self.user_id} resuming at chunk "
+                  f"{plan.completed_chunks + 1}/{len(chunks)} "
+                  f"(reusing {plan.completed_chunks} finished chunks"
+                  + (f", legacy store" if plan.legacy else "")
+                  + (f"; removed {dropped} memories of an unfinished chunk" if dropped else "")
+                  + ")", flush=True)
         _write_build_state(self.store_dir, state)
-        buffer: list[dict] = []
 
-        def _flush() -> None:
-            if not buffer:
-                return
-            chunk_ts = max(int(c.get("t") or 0) for c in buffer)
-            messages = [{"role": "user", "content": _render_event_line(c)} for c in buffer]
-            res = self.memory.add(messages, metadata={"ts": chunk_ts}, infer=True,
-                                  **{"user_id": self.user_id})
-            self._reconcile_ts(res, chunk_ts)
-            self.build_stats["n_chunks"] += 1
+        for index in range(state["completed_chunks"], len(chunks)):
+            try:
+                self._ingest_chunk(index, chunks[index])
+            except BaseException as exc:
+                try:
+                    self._rollback_to(index, state["context_messages"])
+                except Exception as cleanup_exc:  # resume repeats the rollback
+                    print(f"[mem0] user={self.user_id} rollback of chunk {index + 1} failed "
+                          f"({cleanup_exc}); it will be cleaned up on --resume", flush=True)
+                if isinstance(exc, Exception):
+                    raise RuntimeError(
+                        f"mem0 build failed at chunk {index + 1}/{len(chunks)} "
+                        f"({type(exc).__name__}: {exc}). Chunks 1..{index} are kept; "
+                        "rerun with --resume to continue from there.") from exc
+                raise
+            state["completed_chunks"] = index + 1
+            state["context_messages"] = self._context_snapshot()
+            self.build_stats["n_chunks"] = index + 1
             _write_build_state(self.store_dir, state)
-            buffer.clear()
 
-        for row in rows:
-            buffer.append(row)
-            if _should_close_chunk(buffer, cfg, model):
-                _flush()
-        _flush()
         try:
             allm = self.memory.get_all(filters={"user_id": self.user_id}, top_k=10000)
             items = allm.get("results", allm) if isinstance(allm, dict) else allm
@@ -463,15 +780,14 @@ class Mem0Backend:
         capped at `token_cap`. With no query, fall back to the most recent facts."""
         t = int(t_test)
         flt = {"user_id": self.user_id, "ts": {"lt": t}}
-        try:
-            if query:
-                res = self.memory.search(query, filters=flt, top_k=top_k)
-            else:
-                res = self.memory.get_all(filters=flt, top_k=top_k)
-            items = res.get("results", res) if isinstance(res, dict) else res
-        except Exception as exc:  # never crash an eval row on a retrieval hiccup
-            return "", {"memory_mode": True, "mem0": True, "error": str(exc),
-                        "total_tokens": 0, "per_app": {}}
+        # Embedding calls already back off on rate limits. A failure that remains
+        # must fail the row (status=error -> retried by --retry_failed) instead of
+        # silently answering with an empty memory that is then scored as valid.
+        if query:
+            res = self.memory.search(query, filters=flt, top_k=top_k)
+        else:
+            res = self.memory.get_all(filters=flt, top_k=top_k)
+        items = res.get("results", res) if isinstance(res, dict) else res
         items = items or []
         # Most relevant first when searching; else most recent first.
         if not query:

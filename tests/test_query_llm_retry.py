@@ -225,19 +225,66 @@ class QueryLLMRetryTests(unittest.TestCase):
                 patch("query_llm.time.sleep"), redirect_stdout(io.StringIO()):
             self.assertIs(client._openai_create_with_retry({}), response)
 
-    def test_total_attempt_limit_always_raises_last_error(self):
+    def test_rate_limit_backs_off_exponentially_then_succeeds(self):
+        client = self._client(max_timeout_retries=0)
+        response = object()
+        error = RuntimeError("Error code: 429 - concurrent or qps limit exceeded")
+        with patch.object(client, "_create_with_deadline", side_effect=[error] * 8 + [response]) as create, \
+                patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()) as log:
+            self.assertIs(client._openai_create_with_retry({}), response)
+        self.assertEqual(create.call_count, 9)
+        self.assertEqual([c.args[0] for c in sleep.call_args_list], [1, 2, 4, 8, 16, 32, 64, 128])
+        self.assertIn("retry 8/8 in 128s", log.getvalue())
+
+    def test_rate_limit_is_final_only_after_every_backoff_retry(self):
         client = self._client(max_timeout_retries=10)
+        error = RuntimeError("concurrent or qps limit exceeded")
+        with patch.object(client, "_create_with_deadline", side_effect=error) as create, \
+                patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()) as log:
+            with self.assertRaisesRegex(RuntimeError, "qps limit"):
+                client._openai_create_with_retry({})
+        self.assertEqual(create.call_count, 9)
+        self.assertEqual(sleep.call_count, 8)
+        self.assertIn("giving up", log.getvalue())
+
+    def test_openai_rate_limit_error_and_long_server_hint(self):
+        client = self._client()
+        import httpx
+        from openai import RateLimitError
+        request = httpx.Request("POST", "https://example.invalid")
+        error = RateLimitError("Too busy, retry in 20s",
+                               response=httpx.Response(429, request=request), body=None)
+        response = object()
+        with patch.object(client, "_create_with_deadline", side_effect=[error, response]), \
+                patch("query_llm.time.sleep") as sleep, redirect_stdout(io.StringIO()):
+            self.assertIs(client._openai_create_with_retry({}), response)
+        sleep.assert_called_once_with(20.0)
+
+    def test_timeout_budget_is_independent_of_rate_limit_retries(self):
+        client = self._client(max_timeout_retries=1)
         scenarios = [
             [TimeoutError("timed out"), TimeoutError("timed out")],
-            [RuntimeError("429 retry in 1s"), TimeoutError("timed out")],
-            [RuntimeError("429 retry in 1s"), RuntimeError("unsupported temperature")],
+            [RuntimeError("429 retry in 1s"), TimeoutError("timed out"), TimeoutError("timed out")],
         ]
         for errors in scenarios:
             with self.subTest(errors=errors), \
                     patch.object(client, "_create_with_deadline", side_effect=errors), \
                     patch("query_llm.time.sleep"), redirect_stdout(io.StringIO()):
-                with self.assertRaises(type(errors[-1])):
-                    client._openai_create_with_retry({"temperature": 0}, max_retries=2)
+                with self.assertRaises(TimeoutError):
+                    client._openai_create_with_retry({"temperature": 0})
+
+    def test_claude_rate_limit_is_retried(self):
+        client = self._client()
+        client.is_gemini, client.is_claude = False, True
+        client.client = Mock()
+        client.client.messages.create.side_effect = [
+            RuntimeError("429 rate limit"),
+            SimpleNamespace(content=[SimpleNamespace(text="answer")],
+                            usage=SimpleNamespace(input_tokens=1, output_tokens=1)),
+        ]
+        with patch("data_preparation.utils.time.sleep") as sleep, redirect_stdout(io.StringIO()):
+            self.assertEqual(client.query_llm("question"), "answer")
+        sleep.assert_called_once_with(1)
 
     def test_permanent_error_is_not_retried(self):
         client = self._client()

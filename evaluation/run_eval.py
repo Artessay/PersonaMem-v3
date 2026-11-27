@@ -179,7 +179,7 @@ def _parse_args() -> argparse.Namespace:
                         "(default 300; hard deadline adds 20 seconds)")
     p.add_argument("--memory_builder_max_retries", type=int, default=3,
                    help="Additional llm_memory builder retries for empty/truncated responses or timeout/connection/5xx "
-                        "errors (default 3; rate limits retain the shared 8-attempt cap)")
+                        "errors (default 3; rate limits always back off 1s..128s, 8 retries)")
     p.add_argument("--memory_builder_max_output_tokens", type=int, default=None,
                    help="OpenAI-compatible llm_memory builder completion budget, including "
                         "reasoning plus final memory (TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS "
@@ -969,20 +969,34 @@ def main() -> int:
         # Real mem0ai store (Azure LLM + text-embedding-3-large + local qdrant),
         # built ONCE over all events < max(T_test). Per-query top-k retrieval is
         # time-masked via a `ts < T_test` filter. Runs in-process (workers=1).
-        from evaluation.mem0_backend import Mem0Backend, Mem0ReuseError, validate_reusable_store
+        from evaluation.mem0_backend import (
+            Mem0Backend, Mem0ReuseError, plan_resume, read_build_state, validate_reusable_store,
+        )
         boundaries = sorted({int(r["ts"]) for r in rows})
         t_max = (boundaries[-1] + 1) if boundaries else 0
         llm_dep = None if args.model in (None, "gpt-5.5") else args.model
+        build_cfg = {"builder_model": args.model, "chunk_k": args.memory_chunk_k}
         # Judge-replay reuses the existing on-disk store: generation is
         # disabled, so rebuilding (rm -rf + full re-ingest via Azure LLM +
         # embeddings) would be pure waste — retrieval only needs the vectors
         # already there from the original run.
         reuse_store = (args.resume or bool(args.replay_from) or args.reuse_mem0_store) and (run_dir / "mem0_store").exists()
-        if reuse_store:
+        prior_state = read_build_state(run_dir) if reuse_store else None
+        # An unfinished build (failed or interrupted) is continued on resume:
+        # from its finished chunks when compatible, else rebuilt from scratch (a
+        # partial store never serves answers either way).
+        unfinished = (prior_state is not None and prior_state.get("status") != "complete"
+                      and not args.replay_from)
+        build_t_max, resume_plan, fresh_reason = t_max, None, ""
+        if unfinished:
+            planned, fresh_reason = plan_resume(
+                run_dir, bq, args.user_id, t_max, llm_deployment=llm_dep, cfg=build_cfg)
+            if planned is not None:
+                build_t_max, resume_plan = planned.t_max, planned
+        if reuse_store and not unfinished:
             try:
                 bstats = validate_reusable_store(
-                    run_dir, bq, args.user_id, t_max, llm_deployment=llm_dep,
-                    cfg={"builder_model": args.model, "chunk_k": args.memory_chunk_k},
+                    run_dir, bq, args.user_id, t_max, llm_deployment=llm_dep, cfg=build_cfg,
                 )
                 memory_store_completed_at = bstats.get("completed_at") or memory_store_completed_at
             except Mem0ReuseError as exc:
@@ -993,14 +1007,26 @@ def main() -> int:
             m0 = Mem0Backend(args.user_id, run_dir, llm_deployment=llm_dep,
                              token_cap=args.memory_token_cap, fresh=False)
         else:
-            print(f"[run_eval] mem0 mode: building real-mem0 store up to T={t_max} "
-                  f"(LLM={llm_dep or 'MEM0_LLM_MODEL|AZURE_OPENAI_DEPLOYMENT_NAME'}, "
-                  f"embed={os.getenv('MEM0_EMBEDDING_MODEL') or 'text-embedding-3-large'}, "
-                  f"cap={args.memory_token_cap})...", flush=True)
+            if resume_plan is not None:
+                print(f"[run_eval] mem0 mode: RESUMING unfinished store at "
+                      f"{run_dir / 'mem0_store'} up to T={build_t_max} "
+                      f"(reusing {resume_plan.completed_chunks} finished chunks"
+                      + (", legacy store" if resume_plan.legacy else "") + ")", flush=True)
+            else:
+                if unfinished:
+                    print(f"[run_eval] mem0 mode: discarding unfinished store "
+                          f"({fresh_reason}); rebuilding from scratch", flush=True)
+                print(f"[run_eval] mem0 mode: building real-mem0 store up to T={t_max} "
+                      f"(LLM={llm_dep or 'MEM0_LLM_MODEL|AZURE_OPENAI_DEPLOYMENT_NAME'}, "
+                      f"embed={os.getenv('MEM0_EMBEDDING_MODEL') or 'text-embedding-3-large'}, "
+                      f"cap={args.memory_token_cap})...", flush=True)
             m0 = Mem0Backend(args.user_id, run_dir, llm_deployment=llm_dep,
-                             token_cap=args.memory_token_cap)
-            bstats = m0.build(bq, t_max, {"builder_model": args.model,
-                                          "chunk_k": args.memory_chunk_k})
+                             token_cap=args.memory_token_cap, fresh=resume_plan is None)
+            try:
+                bstats = m0.build(bq, build_t_max, build_cfg, resume=resume_plan or False)
+            except (RuntimeError, Mem0ReuseError) as exc:
+                print(f"[run_eval] mem0 build failed: {exc}", file=sys.stderr, flush=True)
+                return 1
             memory_store_completed_at = dt.datetime.now(dt.timezone.utc).isoformat()
         snapshot_cache.attach_mem0_backend(m0)
         memory_build_stats = {

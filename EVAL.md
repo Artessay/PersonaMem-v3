@@ -812,8 +812,9 @@ The `llm_memory` ledger is built **once per persona, then reused**. `build_check
 **Timeouts and recovery.** The OpenAI-compatible memory builder has its own
 `--memory_builder_timeout` (default 300 seconds, with a 320-second hard deadline)
 and `--memory_builder_max_retries` (default 3 additional retries for timeout,
-connection, or HTTP 5xx errors, with 2/4/8-second backoff). The shared total
-attempt cap remains 8, including rate-limit retries. Answer/judge clients retain
+connection, or HTTP 5xx errors, with 2/4/8-second backoff). Rate limits are
+counted separately: they back off 1, 2, 4, ... 128 seconds (8 retries) before the
+error is final. Answer/judge clients retain
 their 180-second timeout and one transient retry. Logs report each build step's
 boundary, event count, token count, duration, and transient retries. If a build
 still fails, it exits without marking that boundary complete or starting the
@@ -890,7 +891,7 @@ for uid in $PERSONAS; do
 done
 ```
 
-This cut an all-personas @4096 build from ~50 min (throttled at the answer-sized concurrency, where only ~3 build calls were ever in flight) to **~10 min** (built all-personas-in-parallel, which saturates the ~50 calls/min rate cap — the build is rate-bound, not concurrency-bound, once you stop under-subscribing the cap). **Caveat:** the ledger is cached, so it is NOT rebuilt on `--resume`. Changing the cap or builder model requires a fresh build — delete `{run_dir}/memory_states/` (and `results.csv` if you also want fresh answers) or `--build_only` into a fresh `--run_dir`. A known shutdown wedge (the process can hang on a pooled Azure socket *after* writing its last artifact) means a robust launcher should detect completion (the `--build_only: ledger built` line, or `summary.json` for an answer run) and kill the process rather than relying on a clean exit. `mem0` has no decoupled build — its qdrant store is rebuilt fresh by default, but `--reuse_mem0_store` (and judge-replay via `--replay_from`) reuse the existing on-disk `{run_dir}/mem0_store` without rebuilding (`fresh=False`, no re-ingest).
+This cut an all-personas @4096 build from ~50 min (throttled at the answer-sized concurrency, where only ~3 build calls were ever in flight) to **~10 min** (built all-personas-in-parallel, which saturates the ~50 calls/min rate cap — the build is rate-bound, not concurrency-bound, once you stop under-subscribing the cap). **Caveat:** the ledger is cached, so it is NOT rebuilt on `--resume`. Changing the cap or builder model requires a fresh build — delete `{run_dir}/memory_states/` (and `results.csv` if you also want fresh answers) or `--build_only` into a fresh `--run_dir`. A known shutdown wedge (the process can hang on a pooled Azure socket *after* writing its last artifact) means a robust launcher should detect completion (the `--build_only: ledger built` line, or `summary.json` for an answer run) and kill the process rather than relying on a clean exit. `mem0` has no decoupled build — its qdrant store is rebuilt fresh by default, but `--reuse_mem0_store` (and judge-replay via `--replay_from`) reuse the existing on-disk `{run_dir}/mem0_store` without rebuilding (`fresh=False`, no re-ingest). Ingestion is checkpointed per chunk: a failed chunk is rolled back (its memories, entity links, history rows and extraction context) and `--resume` continues from the last finished chunk, reusing it and every earlier one — also for stores written before per-chunk checkpoints existed, whose progress is recovered from `stats.n_chunks` and each memory's `ts`. Only an unfinished store with different settings, chunking, or source events is rebuilt.
 
 ### Reference results: accuracy vs token cost (gpt-5.5)
 
@@ -1118,7 +1119,7 @@ The same LLM judge is used across all eval modes (`agent_tools`, `codex_agent`, 
 | `--memory_builder_model` | `=--model` | Model that builds the memory (`llm_memory`/`mem0` modes) |
 | `--memory_builder_temperature` | `0.0` | Temperature for memory-build calls (`llm_memory` mode) |
 | `--memory_builder_timeout` | `300` | OpenAI-compatible `llm_memory` builder timeout in seconds; hard deadline adds 20 seconds |
-| `--memory_builder_max_retries` | `3` | Additional builder retries for empty/truncated output or timeout/connection/5xx errors; shared total attempt cap is 8 |
+| `--memory_builder_max_retries` | `3` | Additional builder retries for empty/truncated output or timeout/connection/5xx errors; rate limits separately back off 1s..128s (8 retries) |
 | `--max_output_tokens` | `$EVAL_LLM_MAX_OUTPUT_TOKENS` or `32768` | Direct answer completion budget; `0` uses provider defaults |
 | `--judge_max_output_tokens` | `$EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS` or the answer budget | Judge completion budget; supports `0` |
 | `--memory_builder_max_output_tokens` | `$TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS` or the answer budget | `llm_memory` builder completion budget including reasoning and final text; supports `0`; does not change the injected memory cap |
