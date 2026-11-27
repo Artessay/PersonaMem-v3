@@ -10,7 +10,7 @@
 # Usage:
 #   scripts/run_eval_matrix.sh [--personas "1 2 3"] [--modes "llm_longctx mem0"] \
 #       [--limit N] [--gpt-model gpt-5.5] [--claude-model opus] \
-#       [--gpt-workers 8] [--agent-workers 1] [--jobs 1] [--no-resume]
+#       [--gpt-workers 4] [--agent-workers 1] [--jobs 1] [--no-resume]
 #
 # --limit N         cap rows per (mode,persona) — use for the smoke test.
 # --jobs N          run up to N gpt-mode (mode,persona) jobs concurrently.
@@ -31,15 +31,12 @@ MODES="llm_longctx llm_memory mem0 agent_tools mcp_agent"
 GPT_MODEL="gpt-5.5"          # QueryLLM maps this to AZURE_OPENAI_DEPLOYMENT_NAME=gpt-5.5
 CLAUDE_MODEL="opus"             # alias -> latest opus (opus-4.8)
 JUDGE_MODEL="gpt-5.5"
-GPT_WORKERS=8
+GPT_WORKERS=4
 AGENT_WORKERS=1
-JOBS=1            # cross-persona concurrency for llm_memory (workers=8 intra-persona)
-MEM0_JOBS=20     # cross-persona concurrency for mem0 — DEFAULT: all selected personas at once.
-                 # mem0 is workers=1 (serial per persona) AND rate-light (~1 in-flight
-                 # call/persona, ~36% of the Azure cap at 6-way), so run them all in
-                 # parallel; backoff absorbs any overflow. REQUIRES per-persona
-                 # MEM0_DIR isolation (run_one) — else personas collide on the global
-                 # ~/.mem0/migrations_qdrant lock (portalocker.AlreadyLocked).
+JOBS=1            # cross-persona concurrency for llm_memory (workers=4 intra-persona)
+MEM0_JOBS=3      # keep cross-persona memory construction conservative
+                 # Direct LLM/embedding calls share the checkout's request cap.
+                 # REQUIRES per-persona MEM0_DIR isolation (run_one).
 AGENT_JOBS=1     # cross-persona concurrency for the opus agent modes
 RATE_LIMIT=""    # per-client concurrency semaphore (run_eval --rate_limit); blank=default 50
 LIMIT=""
@@ -137,7 +134,7 @@ for mode in $MODES; do
     # rate limit. llm_longctx (no build) keeps jobs=1 x high workers.
     case "$mode" in
       mem0)       mode_jobs="$MEM0_JOBS";;   # workers=1 + rate-light → parallelize hard
-      llm_memory) mode_jobs="$JOBS";;        # workers=8 intra-persona → keep jobs low
+      llm_memory) mode_jobs="$JOBS";;        # workers=4 intra-persona → keep jobs low
       *)          mode_jobs=1;;
     esac
     echo "[matrix] $mode: $mode_jobs persona(s) concurrent x $GPT_WORKERS worker(s)"

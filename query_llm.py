@@ -12,6 +12,7 @@ import base64
 import threading
 from collections import defaultdict
 from dotenv import load_dotenv
+from evaluation.request_limits import acquire_request_slot, limited_request, request_limit
 
 
 class LLMResponseError(ValueError):
@@ -45,6 +46,7 @@ class QueryLLM:
     def __init__(self, args, rate_limit_per_min=50):
         self.args = args
         load_dotenv(override=False)
+        request_limit()
         self.request_timeout_s = float(args.get("request_timeout_s", 180.0))
         self.request_deadline_s = self.request_timeout_s + 20.0
         self.max_timeout_retries = int(args.get("max_timeout_retries", 1))
@@ -550,7 +552,7 @@ class QueryLLM:
         if config is not None:
             kw["config"] = config
         return utils.retry_on_rate_limit(
-            lambda: self.client.models.generate_content(**kw),
+            lambda: limited_request(self.client.models.generate_content, **kw),
             label=f"QueryLLM model={self.model}",
             is_rate_limit=lambda e: utils.is_rate_limit_error(e) or "exhausted" in str(e).lower(),
         )
@@ -567,6 +569,7 @@ class QueryLLM:
         process."""
         import threading as _th, queue as _q
         out = _q.Queue(maxsize=1)
+        slot = acquire_request_slot()
 
         def _run():
             try:
@@ -576,8 +579,15 @@ class QueryLLM:
                     out.put(("err", exc))
                 except Exception:
                     pass
+            finally:
+                # A timed-out call still occupies a slot until it really ends.
+                slot.close()
 
-        _th.Thread(target=_run, daemon=True).start()
+        try:
+            _th.Thread(target=_run, daemon=True).start()
+        except BaseException:
+            slot.close()
+            raise
         try:
             kind, val = out.get(timeout=deadline_s)
         except _q.Empty:
@@ -854,7 +864,7 @@ class QueryLLM:
                 if temperature is not None:
                     _claude_kwargs["temperature"] = temperature
                 response = utils.retry_on_rate_limit(
-                    lambda: self.client.messages.create(**_claude_kwargs),
+                    lambda: limited_request(self.client.messages.create, **_claude_kwargs),
                     label=f"QueryLLM model={self.model}")
 
                 # Log cache usage stats

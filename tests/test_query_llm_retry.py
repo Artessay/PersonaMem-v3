@@ -344,6 +344,42 @@ class QueryLLMRetryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._client(max_output_tokens=-1)
 
+    def test_timed_out_request_keeps_slot_until_network_thread_finishes(self):
+        release, second_started, first_finished = threading.Event(), threading.Event(), threading.Event()
+        client = self._client()
+        calls = []
+
+        def create(**kwargs):
+            calls.append(kwargs["model"])
+            if kwargs["model"] == "first":
+                release.wait(3)
+                first_finished.set()
+            else:
+                second_started.set()
+            return "response"
+
+        client.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "EVAL_REQUEST_LOCK_DIR": directory, "EVAL_MAX_INFLIGHT": "1",
+        }):
+            second = None
+            try:
+                with self.assertRaises(TimeoutError):
+                    client._create_with_deadline({"model": "first"}, deadline_s=0.01)
+                second = threading.Thread(target=client._create_with_deadline,
+                                          args=({"model": "second"},))
+                second.start()
+                self.assertFalse(second_started.wait(0.15))
+                release.set()
+                self.assertTrue(first_finished.wait(2))
+                self.assertTrue(second_started.wait(2))
+                second.join(2)
+                self.assertEqual(calls, ["first", "second"])
+            finally:
+                release.set()
+                if second is not None:
+                    second.join(3)
+
     def test_default_answer_budget_is_sent_to_qwen(self):
         client = self._client()
         client.is_gemini = client.is_claude = False

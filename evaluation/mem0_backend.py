@@ -276,8 +276,9 @@ def _install_api_retries(memory, failures: list) -> None:
 
         @wraps(fn)
         def wrapped(*args, **kwargs):
+            from evaluation.request_limits import limited_request
             try:
-                return retry_on_rate_limit(lambda: fn(*args, **kwargs), label=label,
+                return retry_on_rate_limit(lambda: limited_request(fn, *args, **kwargs), label=label,
                                            is_rate_limit=_is_retryable_api_error)
             except Exception as exc:
                 failures.append(f"{label}.{name}: {type(exc).__name__}: {exc}")

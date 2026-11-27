@@ -39,6 +39,7 @@ scripts/codex_hp_refill.sh
 # Eval outputs + operational scratch (logs, per-mode result trees, refill scripts)
 results/
 results_gemini/
+tmp/
 
 # Nested Overleaf paper repo (own remote = git.overleaf.com)
 overleaf/

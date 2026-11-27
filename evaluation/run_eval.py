@@ -48,6 +48,8 @@ from evaluation.inference_utils import SnapshotCache
 from evaluation.run_eval_dispatch import DispatchContext, dispatch_single
 from evaluation.task_registry import QUERIES_CSV_VERSION
 from evaluation.prompts import DEFAULT_MEMORY_TOKEN_CAP
+from evaluation.process_control import managed_process_pool, run_cli
+from evaluation.request_limits import request_limit
 from data_preparation.utils import resolve_max_output_tokens
 
 try:
@@ -230,13 +232,19 @@ def _parse_args() -> argparse.Namespace:
                         "Lets the build run at high cross-persona concurrency "
                         "(decoupled from the rate-heavy answer phase); a later "
                         "--resume run reuses the cached ledger and only answers.")
-    p.add_argument("--workers", type=int, default=8,
-                   help="Parallel worker count for non-agentic rows (default 8; "
-                        "12 was too aggressive for Azure gpt-5.5 and tripped 429s). "
-                        "Agentic rows (T6-T19) always run sequentially in a "
-                        "dedicated worker because they share writes.jsonl. "
+    p.add_argument("--workers", type=int, default=4,
+                   help="Parallel worker count for non-agentic rows (default 4). "
+                        "Direct API calls share at most 7 in-flight requests across this checkout. "
+                        "MCP write tasks run in a dedicated sequential worker "
+                        "because they share writes.jsonl. "
                         "--workers 1 disables parallelism (original behavior).")
     args = p.parse_args()
+    if args.workers < 1:
+        p.error("--workers must be positive")
+    try:
+        request_limit()
+    except ValueError as exc:
+        p.error(str(exc))
     if not math.isfinite(args.memory_builder_timeout) or args.memory_builder_timeout <= 0:
         p.error("--memory_builder_timeout must be finite and positive")
     if args.memory_builder_max_retries < 0:
@@ -1287,20 +1295,7 @@ def main() -> int:
                 _emit(_run_seq_row(row))
         else:
             import concurrent.futures
-            from concurrent.futures import ProcessPoolExecutor
-
-            # Sequential agentic queue runs in a parent-process thread
-            # — shares `ctx` and parent os.environ (no race because
-            # parallel workers never touch the overlay).
-            seq_done_flag = threading.Event()
-
-            def _drive_sequential():
-                for row in sequential_rows:
-                    _emit(_run_seq_row(row))
-                seq_done_flag.set()
-
-            seq_thread = threading.Thread(target=_drive_sequential, daemon=False)
-            seq_thread.start()
+            from contextlib import ExitStack
 
             # Parallel pool drives the non-agentic queue. Each worker
             # gets its own per-rate-limit budget so the aggregate stays
@@ -1319,69 +1314,83 @@ def main() -> int:
             # IPC); anything past 900s is a true hang and we record an
             # error instead of blocking the whole eval forever.
             FUTURE_TIMEOUT_S = 900
-            with ProcessPoolExecutor(max_workers=args.workers) as pool:
-                fut_to_payload = {
-                    pool.submit(_run_one_in_worker, p): p for p in payloads
-                }
-                pending = set(fut_to_payload.keys())
-                while pending:
-                    done, _ = concurrent.futures.wait(
-                        pending,
-                        timeout=FUTURE_TIMEOUT_S,
-                        return_when=concurrent.futures.FIRST_COMPLETED,
-                    )
-                    if not done:
-                        # Nothing completed in 15 min → assume all
-                        # remaining futures are wedged. Record them as
-                        # errors so results.csv reaches its expected
-                        # row count, then break out.
-                        print(
-                            f"[run_eval] WARN: {len(pending)} futures "
-                            f"hung past {FUTURE_TIMEOUT_S}s — recording "
-                            f"as errors and continuing.",
-                            file=sys.stderr, flush=True,
-                        )
-                        for fut in pending:
-                            payload = fut_to_payload[fut]
-                            row = payload["row"]
-                            _emit({
-                                "query_id": row["query_id"],
-                                "seq": row["seq"],
-                                "user_id": args.user_id,
-                                "task_type": row["task_type"],
-                                "ts": row["ts"],
-                                "metrics_json": "",
-                                "status": "error",
-                                "duration_ms": FUTURE_TIMEOUT_S * 1000,
-                                "error": f"future_hung_no_completion_in_{FUTURE_TIMEOUT_S}s",
-                                "agent_response": "",
-                            })
-                            fut.cancel()
-                        break
-                    for fut in done:
-                        pending.discard(fut)
-                        try:
-                            _emit(fut.result(timeout=5))
-                        except Exception as e:
-                            if args.mode == "codex_agent" and "usage limit" in str(e).lower():
-                                raise
-                            payload = fut_to_payload[fut]
-                            row = payload["row"]
-                            _emit({
-                                "query_id": row["query_id"],
-                                "seq": row["seq"],
-                                "user_id": args.user_id,
-                                "task_type": row["task_type"],
-                                "ts": row["ts"],
-                                "metrics_json": "",
-                                "status": "error",
-                                "duration_ms": 0,
-                                "error": f"worker_future_error: {type(e).__name__}: {e}",
-                                "agent_response": "",
-                            })
+            class PoolStalled(RuntimeError):
+                pass
 
-            # Wait for the sequential queue to drain (if it hasn't already).
-            seq_thread.join()
+            try:
+                with ExitStack() as stack:
+                    pool = stack.enter_context(managed_process_pool(args.workers))
+                    fut_to_payload = {
+                        pool.submit(_run_one_in_worker, p): p for p in payloads
+                    }
+                    # Keep overlay writes ordered without a non-daemon parent thread.
+                    seq_payloads = iter(_build_payload(row, args, run_dir, per_worker, memory_checkpoints)
+                                        for row in sequential_rows)
+                    seq_pool = stack.enter_context(managed_process_pool(1)) if sequential_rows else None
+                    seq_future = None
+                    if seq_pool is not None:
+                        payload = next(seq_payloads)
+                        seq_future = seq_pool.submit(_run_one_in_worker, payload)
+                        fut_to_payload[seq_future] = payload
+                    pending = set(fut_to_payload.keys())
+                    while pending:
+                        done, _ = concurrent.futures.wait(
+                            pending,
+                            timeout=FUTURE_TIMEOUT_S,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        if not done:
+                            print(
+                                f"[run_eval] WARN: {len(pending)} futures "
+                                f"hung past {FUTURE_TIMEOUT_S}s; stopping workers.",
+                                file=sys.stderr, flush=True,
+                            )
+                            hung_payloads = [fut_to_payload[fut] for fut in pending]
+                            hung_payloads.extend(seq_payloads)
+                            for payload in hung_payloads:
+                                row = payload["row"]
+                                _emit({
+                                    "query_id": row["query_id"],
+                                    "seq": row["seq"],
+                                    "user_id": args.user_id,
+                                    "task_type": row["task_type"],
+                                    "ts": row["ts"],
+                                    "metrics_json": "",
+                                    "status": "error",
+                                    "duration_ms": FUTURE_TIMEOUT_S * 1000,
+                                    "error": f"future_hung_no_completion_in_{FUTURE_TIMEOUT_S}s",
+                                    "agent_response": "",
+                                })
+                            raise PoolStalled()
+                        for fut in done:
+                            pending.discard(fut)
+                            payload = fut_to_payload[fut]
+                            try:
+                                _emit(fut.result(timeout=5))
+                            except Exception as e:
+                                if args.mode == "codex_agent" and "usage limit" in str(e).lower():
+                                    raise
+                                row = payload["row"]
+                                _emit({
+                                    "query_id": row["query_id"],
+                                    "seq": row["seq"],
+                                    "user_id": args.user_id,
+                                    "task_type": row["task_type"],
+                                    "ts": row["ts"],
+                                    "metrics_json": "",
+                                    "status": "error",
+                                    "duration_ms": 0,
+                                    "error": f"worker_future_error: {type(e).__name__}: {e}",
+                                    "agent_response": "",
+                                })
+                            if fut is seq_future:
+                                payload = next(seq_payloads, None)
+                                if payload is not None:
+                                    seq_future = seq_pool.submit(_run_one_in_worker, payload)
+                                    fut_to_payload[seq_future] = payload
+                                    pending.add(seq_future)
+            except PoolStalled:
+                pass
     finally:
         if bar is not None:
             bar.close()
@@ -1520,4 +1529,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(run_cli(main))

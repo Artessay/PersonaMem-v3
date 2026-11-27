@@ -22,13 +22,38 @@
 # Logs: results/_logs/{label}.{uid}.{stdout,stderr}
 # Aggregates: results/aggregate/ (per-mode summaries + final comparison.csv)
 set -uo pipefail
+set +m
 cd "$(dirname "${BASH_SOURCE[0]}")"
+
+active_pid=""
+stop_run() {
+  local rc="$1"
+  trap '' INT TERM
+  echo "[stop] stopping experiment processes; saved results are kept for resume" >&2
+  active_pid="${active_pid:-$(jobs -pr)}"
+  if [[ -n "$active_pid" ]]; then
+    kill -TERM -- "-$active_pid" 2>/dev/null || true
+    for ((attempt=0; attempt<100; attempt++)); do
+      kill -0 -- "-$active_pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL -- "-$active_pid" 2>/dev/null || true
+    wait "$active_pid" 2>/dev/null || true
+  fi
+  exit "$rc"
+}
+trap 'stop_run 130' INT
+trap 'stop_run 143' TERM
 
 TAG="${TAG:-qwen38_27b}"
 MODES="${MODES:-llm_longctx llm_memory mem0}"
 SKIP_USERS="${SKIP_USERS:-}"
 FORCE="${FORCE:-0}"
 DRY_RUN="${DRY_RUN:-0}"
+if [[ "$DRY_RUN" != "1" ]] && ! command -v setsid >/dev/null; then
+  echo "ERROR: setsid (util-linux) is required to supervise experiment processes" >&2
+  exit 2
+fi
 
 # Full cohort = numeric backend dirs that actually have test.json. Do NOT take
 # the 998 ids from data/gistbench_input.csv: run_eval.py exits 2 without test.json.
@@ -124,11 +149,20 @@ for mode in "${modes[@]}"; do
     out="results/_logs/$label.$uid.stdout"
     err="results/_logs/$label.$uid.stderr"
     echo "[run ] $label/$uid -> $rundir  (log: $err)"
-    if "${cmd[@]}" >"$out" 2>"$err"; then
+    # The runner also exits if this supervisor is forcibly killed.
+    PM3_SUPERVISOR_PID=$$ setsid "${cmd[@]}" >"$out" 2>"$err" &
+    active_pid=$!
+    if wait "$active_pid"; then
+      active_pid=""
       echo "[done] $label/$uid"
       ran=$((ran + 1))
     else
       rc=$?
+      # Do not treat a user interruption as an ordinary failed persona.
+      if [[ "$rc" == 130 || "$rc" == 143 || "$rc" == 137 ]]; then
+        stop_run "$rc"
+      fi
+      active_pid=""
       echo "[fail] $label/$uid exit=$rc — see $err" >&2
       failed+=("$label/$uid (exit=$rc) — $err")
     fi

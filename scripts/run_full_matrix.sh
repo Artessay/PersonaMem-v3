@@ -16,8 +16,8 @@ PERSONAS="${PERSONAS:-${PERSONAS_EXTENDED:-}}"
 GPT=gpt-5.5
 JUDGE=gpt-5.5
 OPUS=opus
-WORKERS=8          # intra-persona answer concurrency for longctx/memory
-CONC_GPT=3         # personas at a time for longctx/memory (rate-limit safe)
+WORKERS=4          # intra-persona answer concurrency for longctx/memory
+CONC_GPT=1         # conservative cross-persona concurrency
 JOBS_MEM0=3        # mem0 forces --workers 1 in-process → parallelize across personas
 
 ts(){ date +%H:%M:%S; }

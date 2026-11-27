@@ -86,6 +86,31 @@ python evaluation/run_eval.py --user_id 115 --mode llm_longctx \
 
 `--mode` ∈ `llm_longctx` (long-context baseline) · `llm_memory` (textual memory) · `mem0` (mem0 memory) · `claude_code` (Claude Code agent over time-masked filesystem snapshots) · `codex` (Codex CLI agent over the same snapshots). The judge is always `gpt-5.5`.
 
+Evaluations default to **4 workers**. Direct model requests share a host-wide
+limit of **7 in-flight calls** per checkout and OS user, including answers,
+judges, and mem0 extraction/embeddings across separate runs and `screen` sessions.
+Set `EVAL_MAX_INFLIGHT` to a value from 1 to 7 to lower the limit; use the same
+setting in every concurrently running session. Slots are released automatically
+when a process exits. Lockfiles are created under `tmp/request_slots/<uid>/` in
+the project root, independently of each session's working directory or `TMPDIR`.
+This directory is ignored by Git. `EVAL_REQUEST_LOCK_DIR` can override it;
+relative overrides are also resolved from the project root. All concurrent
+sessions must use the same lock directory. Stop existing experiments before
+changing the directory, and never delete active lockfiles: doing so splits the
+shared limit. If the directory is inaccessible, the run fails instead of silently
+using a separate directory and bypassing the cap.
+
+A timed-out OpenAI call retains its slot until its network
+thread finishes, so retries cannot bypass the cap. This is a concurrency limit,
+not a requests-per-second quota; other hosts, checkouts, external agent CLIs,
+and already submitted remote batch jobs are outside this limit.
+
+Press Ctrl+C once to stop `command_full.sh` or a direct `run_eval.py` invocation.
+The runner cancels queued work and terminates its worker process groups, escalating
+to SIGKILL after a short grace period. The full-cohort script stops rather than
+launching the next persona. Completed CSV rows remain available for `--resume`.
+Requests already accepted by the provider may finish after the client exits.
+
 Direct LLM calls (answers, judges, data generation, and memory construction)
 default to a **32768-token completion budget**, including reasoning tokens.
 Set `EVAL_LLM_MAX_OUTPUT_TOKENS` in `.env` to change the default; `0` uses the
