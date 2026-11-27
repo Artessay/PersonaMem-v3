@@ -47,7 +47,7 @@ import shutil
 from functools import wraps
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from data_preparation.utils import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 
 from evaluation.backend_query import BackendQuery
 from evaluation.inference_utils import count_tokens
@@ -73,7 +73,7 @@ MEM0_CUSTOM_INSTRUCTIONS = (
 )
 
 EMBED_DIMS = 4096  # qwen3_embedding_8b
-DEFAULT_MEM0_LLM_MAX_TOKENS = DEFAULT_LLM_MAX_OUTPUT_TOKENS
+DEFAULT_MEM0_LLM_MAX_OUTPUT_TOKENS = DEFAULT_LLM_MAX_OUTPUT_TOKENS
 
 _PATCHED = False
 
@@ -180,14 +180,15 @@ def _llm_config(env: dict, model: str | None) -> dict:
 
     Default (OpenAI-compatible): `OPENAI_API_KEY`, `OPENAI_BASE_URL`,
     `MEM0_LLM_MODEL` (default `gpt-5.5`). An explicit `model` arg wins.
-    `MEM0_LLM_MAX_TOKENS` overrides the shared `LLM_MAX_OUTPUT_TOKENS` budget
-    (default 32768). Zero uses the provider default. Reasoning-capable backends
-    need room for both reasoning and JSON.
+    `MEM0_LLM_MAX_OUTPUT_TOKENS` overrides `EVAL_LLM_MAX_OUTPUT_TOKENS`
+    (default 32768). Zero uses the provider default.
     """
     try:
-        max_tokens = resolve_max_output_tokens(os.getenv("MEM0_LLM_MAX_TOKENS") or None) or None
+        max_tokens = resolve_max_output_tokens(env_vars=(
+            "MEM0_LLM_MAX_OUTPUT_TOKENS", "EVAL_LLM_MAX_OUTPUT_TOKENS",
+        )) or None
     except ValueError as exc:
-        raise ValueError("MEM0_LLM_MAX_TOKENS must be a non-negative integer") from exc
+        raise ValueError("MEM0_LLM_MAX_OUTPUT_TOKENS (or its fallback) must be a non-negative integer") from exc
     if _use_azure_llm():
         missing = [k for k in ("key", "endpoint", "api_version") if not env[k]]
         if missing:
@@ -230,7 +231,7 @@ def _guard_empty_llm_response(llm) -> None:
         if response is None or (isinstance(response, str) and not response.strip()):
             raise RuntimeError(
                 "mem0 LLM returned an empty response; reasoning may have exhausted "
-                "the completion budget. Increase MEM0_LLM_MAX_TOKENS and rebuild "
+                "the completion budget. Increase MEM0_LLM_MAX_OUTPUT_TOKENS and rebuild "
                 "the store instead of continuing with missing memories."
             )
         return response

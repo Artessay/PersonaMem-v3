@@ -8,6 +8,23 @@ from typing import List, Dict, Optional, Union
 from datetime import datetime, timezone
 
 
+DEFAULT_LLM_MAX_OUTPUT_TOKENS = 32768
+
+
+def resolve_max_output_tokens(value=None, *, env_vars=("EVAL_LLM_MAX_OUTPUT_TOKENS",),
+                              default=DEFAULT_LLM_MAX_OUTPUT_TOKENS) -> int:
+    """Explicit value > ordered environment overrides > default; 0 omits the cap."""
+    if value is None:
+        value = next((os.environ[name] for name in env_vars if os.getenv(name)), default)
+    try:
+        budget = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("max_output_tokens must be a non-negative integer") from exc
+    if budget < 0:
+        raise ValueError("max_output_tokens must be a non-negative integer")
+    return budget
+
+
 class Colors:
     HEADER = '\033[95m'
     OKBLUE = '\033[94m'

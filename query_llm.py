@@ -1,6 +1,5 @@
 from openai import OpenAI, AzureOpenAI, APIConnectionError
 from data_preparation import utils
-from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 import os
 import re
 from dotenv import load_dotenv
@@ -45,11 +44,11 @@ except ImportError:
 class QueryLLM:
     def __init__(self, args, rate_limit_per_min=50):
         self.args = args
-        load_dotenv(override=True)
+        load_dotenv(override=False)
         self.request_timeout_s = float(args.get("request_timeout_s", 180.0))
         self.request_deadline_s = self.request_timeout_s + 20.0
         self.max_timeout_retries = int(args.get("max_timeout_retries", 1))
-        self.max_output_tokens = resolve_max_output_tokens(args.get("max_output_tokens"))
+        self.max_output_tokens = utils.resolve_max_output_tokens(args.get("max_output_tokens"))
         self.require_content = bool(args.get("require_content", False))
         self.response_diagnostics_path = args.get("response_diagnostics_path")
         if not math.isfinite(self.request_timeout_s) or self.request_timeout_s <= 0:
@@ -236,7 +235,7 @@ class QueryLLM:
             
             print(f"Using Anthropic Claude configuration for model: {model_name}")
             if not self.max_output_tokens:
-                print(f"Claude requires max_tokens; using {DEFAULT_LLM_MAX_OUTPUT_TOKENS} "
+                print(f"Claude requires max_tokens; using {utils.DEFAULT_LLM_MAX_OUTPUT_TOKENS} "
                       "instead of the unlimited setting")
             self.client = anthropic.Anthropic(api_key=claude_api_key)
             self.model = model_name
@@ -853,7 +852,7 @@ class QueryLLM:
 
                 _claude_kwargs = {
                     "model": self.model,
-                    "max_tokens": self.max_output_tokens or DEFAULT_LLM_MAX_OUTPUT_TOKENS,
+                    "max_tokens": self.max_output_tokens or utils.DEFAULT_LLM_MAX_OUTPUT_TOKENS,
                     "messages": claude_messages,
                 }
                 if temperature is not None:

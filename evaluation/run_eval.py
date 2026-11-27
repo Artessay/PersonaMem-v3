@@ -48,7 +48,7 @@ from evaluation.inference_utils import SnapshotCache
 from evaluation.run_eval_dispatch import DispatchContext, dispatch_single
 from evaluation.task_registry import QUERIES_CSV_VERSION
 from evaluation.prompts import DEFAULT_MEMORY_TOKEN_CAP
-from common.llm_config import resolve_max_output_tokens
+from data_preparation.utils import resolve_max_output_tokens
 
 try:
     from tqdm import tqdm
@@ -139,9 +139,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--judge_model", default=os.getenv("EVAL_JUDGE_MODEL", "gpt-5.5"))
     p.add_argument("--max_output_tokens", type=int, default=None,
                    help="Direct LLM answer completion budget "
-                        "(LLM_MAX_OUTPUT_TOKENS or 32768); 0 uses the provider default")
+                        "(EVAL_LLM_MAX_OUTPUT_TOKENS or 32768); "
+                        "0 uses the provider default")
     p.add_argument("--judge_max_output_tokens", type=int, default=None,
-                   help="Judge completion budget (defaults to --max_output_tokens); "
+                   help="Judge completion budget (EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS "
+                        "or the answer budget); "
                         "0 uses the provider default")
     p.add_argument("--rate_limit", type=int, default=50)
     # Phase I.1: judge is ON by default — chatbot tasks need pr_held_out_score
@@ -180,7 +182,8 @@ def _parse_args() -> argparse.Namespace:
                         "errors (default 3; rate limits retain the shared 8-attempt cap)")
     p.add_argument("--memory_builder_max_output_tokens", type=int, default=None,
                    help="OpenAI-compatible llm_memory builder completion budget, including "
-                        "reasoning plus final memory (defaults to --max_output_tokens); "
+                        "reasoning plus final memory (TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS "
+                        "or the answer budget); "
                         "0 uses the provider default; separate from memory_token_cap")
     p.add_argument("--limit", type=int, default=None,
                    help="Cap total query rows (for quick smoke tests)")
@@ -241,10 +244,11 @@ def _parse_args() -> argparse.Namespace:
     try:
         args.max_output_tokens = resolve_max_output_tokens(args.max_output_tokens)
         args.judge_max_output_tokens = resolve_max_output_tokens(
-            args.max_output_tokens if args.judge_max_output_tokens is None else args.judge_max_output_tokens)
+            args.judge_max_output_tokens, env_vars=("EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS",),
+            default=args.max_output_tokens)
         args.memory_builder_max_output_tokens = resolve_max_output_tokens(
-            args.max_output_tokens if args.memory_builder_max_output_tokens is None
-            else args.memory_builder_max_output_tokens)
+            args.memory_builder_max_output_tokens, env_vars=("TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS",),
+            default=args.max_output_tokens)
     except ValueError as exc:
         p.error(str(exc))
     # Canonical public names -> internal mode identifiers (results layouts,

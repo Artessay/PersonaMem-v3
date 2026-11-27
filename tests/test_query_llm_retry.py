@@ -20,14 +20,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from openai import APITimeoutError, APIConnectionError, InternalServerError
 from openai.types.chat import ChatCompletion
 from query_llm import LLMResponseError, QueryLLM
-from common.llm_config import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
+from data_preparation.utils import DEFAULT_LLM_MAX_OUTPUT_TOKENS, resolve_max_output_tokens
 from evaluation import run_eval
 from evaluation.memory_builder import MemoryBuildError, MemoryLedger
 
 
 class QueryLLMRetryTests(unittest.TestCase):
     def setUp(self):
-        env = patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": str(DEFAULT_LLM_MAX_OUTPUT_TOKENS)})
+        env = patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": str(DEFAULT_LLM_MAX_OUTPUT_TOKENS)}, clear=True)
         env.start()
         self.addCleanup(env.stop)
 
@@ -306,18 +306,32 @@ class QueryLLMRetryTests(unittest.TestCase):
         self.assertEqual(create.call_args.args[0]["max_tokens"], 32768)
 
     def test_environment_budget_and_explicit_override(self):
-        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "16384"}):
+        with patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": "16384"}):
             self.assertEqual(self._client().max_output_tokens, 16384)
             self.assertEqual(self._client(max_output_tokens=32768).max_output_tokens, 32768)
             self.assertEqual(self._client(max_output_tokens=0).max_output_tokens, 0)
 
     def test_dotenv_is_loaded_before_resolving_completion_budget(self):
         def load_env(**kwargs):
-            os.environ["LLM_MAX_OUTPUT_TOKENS"] = "16384"
+            os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "16384"
 
         with patch.object(QueryLLM, "_setup_client"), patch("query_llm.load_dotenv", side_effect=load_env):
             client = QueryLLM({"models": {"llm_model": "fake-model"}})
         self.assertEqual(client.max_output_tokens, 16384)
+
+    def test_exported_budget_is_not_overwritten_by_dotenv(self):
+        from dotenv import load_dotenv
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text("EVAL_LLM_MAX_OUTPUT_TOKENS=16384\n")
+
+            def load_env(**kwargs):
+                return load_dotenv(path, **kwargs)
+
+            with patch.object(QueryLLM, "_setup_client"), patch("query_llm.load_dotenv", side_effect=load_env):
+                client = QueryLLM({"models": {"llm_model": "fake-model"}})
+        self.assertEqual(client.max_output_tokens, 32768)
 
     def test_claude_no_longer_has_a_4096_token_default(self):
         for budget, expected in ((32768, 32768), (16384, 16384), (0, 32768)):
@@ -331,6 +345,12 @@ class QueryLLMRetryTests(unittest.TestCase):
             with self.subTest(budget=budget):
                 self.assertEqual(client.query_llm("question"), "answer")
                 self.assertEqual(client.client.messages.create.call_args.kwargs["max_tokens"], expected)
+
+    def test_old_global_budget_is_ignored_by_client(self):
+        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "invalid"}):
+            self.assertEqual(self._client().max_output_tokens, 32768)
+            os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "16384"
+            self.assertEqual(self._client().max_output_tokens, 16384)
 
     def test_gemini_sync_and_cached_config_receive_budget(self):
         class Config(SimpleNamespace):
@@ -375,7 +395,7 @@ class OutputBudgetConfigTests(unittest.TestCase):
     def test_defaults_overrides_and_zero(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertEqual(resolve_max_output_tokens(), 32768)
-        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "16384"}):
+        with patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": "16384"}):
             self.assertEqual(resolve_max_output_tokens(), 16384)
             self.assertEqual(resolve_max_output_tokens(32768), 32768)
             self.assertEqual(resolve_max_output_tokens(0), 0)
@@ -385,8 +405,25 @@ class OutputBudgetConfigTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 resolve_max_output_tokens(value)
 
+    def test_ordered_environment_overrides_preserve_zero(self):
+        env = {"EVAL_LLM_MAX_OUTPUT_TOKENS": "32768", "TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS": "16384"}
+        names = ("TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS", "EVAL_LLM_MAX_OUTPUT_TOKENS")
+        with patch.dict(os.environ, env, clear=True):
+            self.assertEqual(resolve_max_output_tokens(env_vars=names), 16384)
+            self.assertEqual(resolve_max_output_tokens(24576, env_vars=names), 24576)
+            os.environ["TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS"] = "0"
+            self.assertEqual(resolve_max_output_tokens(env_vars=names), 0)
+            os.environ["TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS"] = ""
+            self.assertEqual(resolve_max_output_tokens(env_vars=names), 32768)
+            self.assertEqual(resolve_max_output_tokens(env_vars=(), default=16384), 16384)
+
 
 class EvalMemoryBuilderTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": "32768"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+
     def test_cli_rejects_invalid_builder_settings(self):
         invalid = [("--memory_builder_timeout", "0"),
                    ("--memory_builder_timeout", "nan"),
@@ -401,7 +438,7 @@ class EvalMemoryBuilderTests(unittest.TestCase):
                 run_eval._parse_args()
             self.assertEqual(exc.exception.code, 2)
 
-    def _run_build_only(self, root, error=None):
+    def _run_build_only(self, root, error=None, *, builder_flag=True, expected_budget=24576):
         backend, run_dir = root / "backend", root / "run"
         user_dir = backend / "synthU"
         user_dir.mkdir(parents=True)
@@ -409,8 +446,9 @@ class EvalMemoryBuilderTests(unittest.TestCase):
         argv = ["run_eval.py", "--user_id", "synthU", "--mode", "llm_memory",
                 "--model", "fake-model", "--backend_dir", str(backend),
                 "--run_dir", str(run_dir), "--build_only", "--resume",
-                "--memory_builder_timeout", "600", "--memory_builder_max_retries", "4",
-                "--memory_builder_max_output_tokens", "24576"]
+                "--memory_builder_timeout", "600", "--memory_builder_max_retries", "4"]
+        if builder_flag:
+            argv += ["--memory_builder_max_output_tokens", "24576"]
         ledger = MemoryLedger(user_id="synthU", checkpoints={86400: "fake memory"})
         with patch.object(sys, "argv", argv), \
                 patch.object(run_eval, "_load_queries", return_value=[{"ts": "1000", "query_id": "q1"}]), \
@@ -425,7 +463,7 @@ class EvalMemoryBuilderTests(unittest.TestCase):
         settings = constructor.call_args.args[0]
         self.assertEqual(settings["request_timeout_s"], 600)
         self.assertEqual(settings["max_timeout_retries"], 4)
-        self.assertEqual(settings["max_output_tokens"], 24576)
+        self.assertEqual(settings["max_output_tokens"], expected_budget)
         self.assertTrue(settings["require_content"])
         self.assertEqual(settings["response_diagnostics_path"], str(run_dir / "memory_builder_responses.jsonl"))
         self.assertEqual(build.call_args.kwargs["existing"], {})
@@ -454,7 +492,7 @@ class EvalMemoryBuilderTests(unittest.TestCase):
             return run_eval._parse_args()
 
     def test_cli_defaults_and_per_role_override(self):
-        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "32768"}):
+        with patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": "32768"}):
             args = self._args()
             self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
                               args.memory_builder_max_output_tokens), (32768, 32768, 32768))
@@ -478,6 +516,100 @@ class EvalMemoryBuilderTests(unittest.TestCase):
                 patch("evaluation.run_eval_dispatch.dispatch_single", return_value={"agent_response": "offline answer"}):
             run_eval._run_one_in_worker(payload)
         self.assertEqual([c.args[0]["max_output_tokens"] for c in constructor.call_args_list], [0, 32768])
+
+    def test_eval_answer_and_judge_environment_overrides(self):
+        os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "16384"
+        args = self._args()
+        self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                          args.memory_builder_max_output_tokens), (16384, 16384, 16384))
+        os.environ["EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS"] = "0"
+        args = self._args()
+        self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                          args.memory_builder_max_output_tokens), (16384, 0, 16384))
+        args = self._args("--max_output_tokens", "32768", "--judge_max_output_tokens", "24576",
+                          "--memory_builder_max_output_tokens", "0")
+        self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                          args.memory_builder_max_output_tokens), (32768, 24576, 0))
+
+    def test_role_environment_budgets_reach_parent_and_workers(self):
+        os.environ.update(EVAL_LLM_MAX_OUTPUT_TOKENS="16384", EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS="24576")
+        args = self._args()
+        with patch("query_llm.QueryLLM") as constructor:
+            run_eval._build_llm_clients(args)
+        self.assertEqual([c.args[0]["max_output_tokens"] for c in constructor.call_args_list], [16384, 24576])
+        row = {"query_id": "q1", "seq": "1", "task_type": "offline-task", "ts": "1000",
+               "instance_json": "{}"}
+        payload = run_eval._build_payload(row, args, Path("/tmp/offline-eval"), 1, {})
+        with patch.dict(os.environ), patch("query_llm.QueryLLM") as constructor, \
+                patch("evaluation.run_eval_dispatch.dispatch_single", return_value={"agent_response": "offline answer"}):
+            run_eval._run_one_in_worker(payload)
+        self.assertEqual([c.args[0]["max_output_tokens"] for c in constructor.call_args_list], [24576, 16384])
+
+    def test_invalid_environment_budget_fails_before_llm_setup(self):
+        for name in ("EVAL_LLM_MAX_OUTPUT_TOKENS", "EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS",
+                     "TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS"):
+            with self.subTest(name=name), patch.dict(os.environ, {name: "invalid"}), \
+                    redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                self._args()
+            self.assertEqual(exc.exception.code, 2)
+
+    def test_textual_builder_environment_is_separate_from_answer_and_judge(self):
+        os.environ.update(EVAL_LLM_MAX_OUTPUT_TOKENS="16384", EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS="24576",
+                          TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS="32768")
+        args = self._args()
+        self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                          args.memory_builder_max_output_tokens), (16384, 24576, 32768))
+        os.environ["TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS"] = "0"
+        args = self._args("--max_output_tokens", "32768")
+        self.assertEqual(args.memory_builder_max_output_tokens, 0)
+        args = self._args("--memory_builder_max_output_tokens", "16384")
+        self.assertEqual(args.memory_builder_max_output_tokens, 16384)
+
+    def test_textual_builder_environment_budget_reaches_actual_builder_client(self):
+        for value in (16384, 0):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory, \
+                    patch.dict(os.environ, {"TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS": str(value)}):
+                result, _ = self._run_build_only(Path(directory), builder_flag=False, expected_budget=value)
+            self.assertEqual(result, 0)
+
+    def test_old_global_environment_variable_does_not_affect_any_eval_budget(self):
+        with patch.dict(os.environ, {"LLM_MAX_OUTPUT_TOKENS": "invalid"}):
+            args = self._args()
+            self.assertEqual((args.max_output_tokens, args.judge_max_output_tokens,
+                              args.memory_builder_max_output_tokens), (32768, 32768, 32768))
+
+
+class StandaloneEvalBudgetTests(unittest.TestCase):
+    def setUp(self):
+        env = patch.dict(os.environ, {
+            "EVAL_LLM_MAX_OUTPUT_TOKENS": "16384",
+            "EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS": "24576",
+        })
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_standalone_rejudge_uses_judge_environment(self):
+        from scripts import rejudge_existing
+
+        with patch.object(sys, "argv", ["rejudge", "--judge_model", "offline-model"]), \
+                patch("query_llm.QueryLLM", side_effect=RuntimeError("stop before data")) as constructor:
+            with self.assertRaisesRegex(RuntimeError, "stop before data"):
+                rejudge_existing.main()
+        self.assertEqual(constructor.call_args.args[0]["max_output_tokens"], 24576)
+
+    def test_smoke_scripts_keep_generation_and_eval_roles_separate(self):
+        from scripts import smoke_anchor_op, smoke_drift_session, smoke_sycophancy
+
+        for module in (smoke_anchor_op, smoke_drift_session, smoke_sycophancy):
+            with self.subTest(module=module.__name__), \
+                    patch.object(sys, "argv", ["smoke", "--users", "offline-user"]), \
+                    patch("query_llm.QueryLLM", side_effect=[Mock(), Mock(), RuntimeError("stop before data")]) as constructor:
+                with self.assertRaisesRegex(RuntimeError, "stop before data"):
+                    module.main()
+            settings = [c.args[0] for c in constructor.call_args_list]
+            self.assertNotIn("max_output_tokens", settings[0], "generation should use the default client budget")
+            self.assertEqual(settings[1]["max_output_tokens"], 16384)
+            self.assertEqual(settings[2]["max_output_tokens"], 24576)
 
 
 if __name__ == "__main__":

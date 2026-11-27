@@ -827,11 +827,13 @@ budget can split an unusually large day's update.
 
 **Empty final answers and reasoning budgets.** The OpenAI-compatible
 `llm_memory` builder explicitly sends `--memory_builder_max_output_tokens`
-(default 32768, inherited from `--max_output_tokens`) as `max_tokens` for Qwen/DeepSeek or `max_completion_tokens`
+(default `TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS`, or the answer budget) as
+`max_tokens` for Qwen/DeepSeek or `max_completion_tokens`
 for reasoning GPT models. This completion budget includes reasoning plus final
 memory/summary; `--memory_token_cap` still only caps the injected memory.
-`MEM0_LLM_MAX_TOKENS` affects `mem0` only, not `llm_memory`. Both otherwise use
-the shared `LLM_MAX_OUTPUT_TOKENS` environment budget (default 32768).
+`MEM0_LLM_MAX_OUTPUT_TOKENS` affects `mem0` only, not `llm_memory`. Both otherwise inherit
+`EVAL_LLM_MAX_OUTPUT_TOKENS` (default 32768). Textual memory construction can
+override this with `TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS`.
 Empty final answers
 and `finish_reason=length` now use the same bounded builder retry budget; refusals
 and content filtering fail immediately. Reasoning text is never substituted
@@ -846,9 +848,16 @@ does not produce a final answer; inspect these diagnostics before tuning again.
 
 **Other output limits.** Direct answer, judge and data-generation calls now
 explicitly request the shared 32768-token completion budget, rather than relying
-on a potentially small server default. `--max_output_tokens` changes evaluation
-answers and is inherited by `--judge_max_output_tokens` and
-`--memory_builder_max_output_tokens` unless those flags are supplied separately.
+on a potentially small server default. `EVAL_LLM_MAX_OUTPUT_TOKENS` supplies the
+default for direct LLM calls, including data-generation scripts, and is
+inherited by the memory builder and judge;
+`EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS` overrides the judge specifically, including
+standalone re-judging. `TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS` overrides
+textual memory construction. `--max_output_tokens`, `--judge_max_output_tokens` and
+`--memory_builder_max_output_tokens` remain per-run overrides, with each CLI
+flag taking precedence over its environment default. For mem0 extraction the
+priority is `MEM0_LLM_MAX_OUTPUT_TOKENS` > `EVAL_LLM_MAX_OUTPUT_TOKENS` > 32768.
+Exported environment variables take precedence over `.env` defaults.
 The shared budget also applies to Gemini synchronous/cached/batch calls and
 Claude direct calls (the former hardcoded Claude limit was 4096). Setting a
 budget to `0` uses the provider default; OpenAI/Gemini omit the limit, mem0 sends
@@ -1110,9 +1119,9 @@ The same LLM judge is used across all eval modes (`agent_tools`, `codex_agent`, 
 | `--memory_builder_temperature` | `0.0` | Temperature for memory-build calls (`llm_memory` mode) |
 | `--memory_builder_timeout` | `300` | OpenAI-compatible `llm_memory` builder timeout in seconds; hard deadline adds 20 seconds |
 | `--memory_builder_max_retries` | `3` | Additional builder retries for empty/truncated output or timeout/connection/5xx errors; shared total attempt cap is 8 |
-| `--max_output_tokens` | `$LLM_MAX_OUTPUT_TOKENS` or `32768` | Direct answer completion budget; `0` uses provider defaults |
-| `--judge_max_output_tokens` | `=--max_output_tokens` | Judge completion budget; supports `0` |
-| `--memory_builder_max_output_tokens` | `=--max_output_tokens` | `llm_memory` builder completion budget including reasoning and final text; supports `0`; does not change the injected memory cap |
+| `--max_output_tokens` | `$EVAL_LLM_MAX_OUTPUT_TOKENS` or `32768` | Direct answer completion budget; `0` uses provider defaults |
+| `--judge_max_output_tokens` | `$EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS` or the answer budget | Judge completion budget; supports `0` |
+| `--memory_builder_max_output_tokens` | `$TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS` or the answer budget | `llm_memory` builder completion budget including reasoning and final text; supports `0`; does not change the injected memory cap |
 | `--claude_model` | `$EVAL_CLAUDE_MODEL` or `sonnet` | Claude Code subagent model (`haiku`/`sonnet`/`opus`) |
 | `--judge_model` | `$EVAL_JUDGE_MODEL` or `gpt-5.5` | LLM judge model |
 | `--workers` | `8` | Parallel worker count for non-agentic rows (12 over-saturated Azure gpt-5.5 → 429s). Agentic writes always sequential. `--workers 1` = original sequential behavior. |

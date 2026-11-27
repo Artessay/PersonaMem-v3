@@ -88,14 +88,19 @@ python evaluation/run_eval.py --user_id 115 --mode llm_longctx \
 
 Direct LLM calls (answers, judges, data generation, and memory construction)
 default to a **32768-token completion budget**, including reasoning tokens.
-Set `LLM_MAX_OUTPUT_TOKENS` in `.env` to change it globally; `0` uses the
+Set `EVAL_LLM_MAX_OUTPUT_TOKENS` in `.env` to change the default; `0` uses the
 provider's default rather than imposing a client limit. Claude's direct API
 requires an explicit budget, so `0` falls back to 32768 for that provider.
 Evaluations also accept `--max_output_tokens`, `--judge_max_output_tokens`, and
-`--memory_builder_max_output_tokens`; omitted role-specific flags inherit
-`--max_output_tokens`. mem0 extraction uses `MEM0_LLM_MAX_TOKENS` when set,
-otherwise the shared environment/default budget. Agent CLI turn/cost budgets
-and the 4096-token injected-memory cap are separate and unchanged.
+`--memory_builder_max_output_tokens` for per-run overrides. Without those flags,
+`EVAL_LLM_MAX_OUTPUT_TOKENS` controls direct LLM calls;
+`EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS` overrides the judge budget (otherwise it inherits
+the answer budget). `TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS` overrides textual
+memory construction. Data-generation scripts use `EVAL_LLM_MAX_OUTPUT_TOKENS` too.
+mem0 extraction uses `MEM0_LLM_MAX_OUTPUT_TOKENS`, then the evaluation default. Explicit CLI settings
+take precedence over their environment defaults, and exported variables take
+precedence over `.env`. Agent CLI turn/cost budgets and the 4096-token
+injected-memory cap are separate and unchanged.
 
 For resumable runs with the standard Qwen/DeepSeek defaults, use the wrapper:
 

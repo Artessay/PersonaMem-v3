@@ -37,6 +37,7 @@ except Exception:
 from evaluation import personalization_rubric as pr
 from evaluation.backend_query import BackendQuery
 from evaluation.personalization_rubric import APPLICABILITY
+from data_preparation.utils import resolve_max_output_tokens
 
 
 def _build_gt(bq, uid, inst):
@@ -135,7 +136,11 @@ def main() -> int:
             judge_client = ClaudeLLM(alias)
         else:
             from query_llm import QueryLLM
-            judge_client = QueryLLM({"models": {"llm_model": jm}}, rate_limit_per_min=50)
+            judge_client = QueryLLM({
+                "models": {"llm_model": jm},
+                "max_output_tokens": resolve_max_output_tokens(env_vars=(
+                    "EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS", "EVAL_LLM_MAX_OUTPUT_TOKENS")),
+            }, rate_limit_per_min=50)
 
     scope = set(APPLICABILITY.keys())
     # cluster-based fatigue tasks aren't re-judgeable per-row here

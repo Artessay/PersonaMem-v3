@@ -44,7 +44,7 @@ from evaluation import prompts as prompts_mod
 from evaluation import build_benchmark as bb
 from evaluation.backend_query import BackendQuery
 from evaluation.inference_utils import SnapshotCache
-from data_preparation.utils import extract_json_from_response
+from data_preparation.utils import extract_json_from_response, resolve_max_output_tokens
 
 OP_TASK = "over_personalization_chatbot_text"
 
@@ -78,8 +78,11 @@ def main() -> int:
 
     from query_llm import QueryLLM
     pick_llm = QueryLLM({"models": {"llm_model": args.pick_model}}, rate_limit_per_min=200)
-    baseline = QueryLLM({"models": {"llm_model": args.model}}, rate_limit_per_min=200)
-    judge = QueryLLM({"models": {"llm_model": args.judge_model}}, rate_limit_per_min=200)
+    baseline = QueryLLM({"models": {"llm_model": args.model}, "max_output_tokens": resolve_max_output_tokens()},
+        rate_limit_per_min=200)
+    judge = QueryLLM({"models": {"llm_model": args.judge_model}, "max_output_tokens": resolve_max_output_tokens(
+        env_vars=("EVAL_JUDGE_LLM_MAX_OUTPUT_TOKENS", "EVAL_LLM_MAX_OUTPUT_TOKENS"))},
+        rate_limit_per_min=200)
 
     # ---- Phase 1 (sequential, fast): per-user context (pre-warm BackendQuery
     # so worker threads only do dict reads) + collect the op pick-tasks.

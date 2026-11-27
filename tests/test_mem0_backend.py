@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from evaluation.mem0_backend import (
-    DEFAULT_MEM0_LLM_MAX_TOKENS,
+    DEFAULT_MEM0_LLM_MAX_OUTPUT_TOKENS,
     _azure_env,
     _embedder_config,
     _guard_empty_llm_response,
@@ -43,11 +43,11 @@ class Mem0ConfigTests(unittest.TestCase):
 
     def test_default_extraction_budget_allows_reasoning_and_json(self):
         cfg = _llm_config(_azure_env(), None)
-        self.assertEqual(cfg["config"]["max_tokens"], DEFAULT_MEM0_LLM_MAX_TOKENS)
+        self.assertEqual(cfg["config"]["max_tokens"], DEFAULT_MEM0_LLM_MAX_OUTPUT_TOKENS)
         self.assertEqual(cfg["config"]["model"], "Qwen3.8-27B-astra")
 
     def test_custom_extraction_budget_and_explicit_model(self):
-        os.environ["MEM0_LLM_MAX_TOKENS"] = "16384"
+        os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"] = "16384"
         cfg = _llm_config(_azure_env(), "explicit-model")
         self.assertEqual(cfg["config"]["max_tokens"], 16384)
         self.assertEqual(cfg["config"]["model"], "explicit-model")
@@ -58,7 +58,7 @@ class Mem0ConfigTests(unittest.TestCase):
             "AZURE_OPENAI_ENDPOINT": "https://example.invalid",
             "AZURE_OPENAI_API_VERSION": "offline-version",
             "AZURE_OPENAI_DEPLOYMENT_NAME": "azure-model",
-            "MEM0_LLM_MAX_TOKENS": "4096",
+            "MEM0_LLM_MAX_OUTPUT_TOKENS": "4096",
         })
         cfg = _llm_config(_azure_env(), None)
         self.assertEqual(cfg["provider"], "azure_openai")
@@ -68,19 +68,19 @@ class Mem0ConfigTests(unittest.TestCase):
     def test_invalid_extraction_budget_is_rejected(self):
         for value in ("-1", "invalid"):
             with self.subTest(value=value):
-                os.environ["MEM0_LLM_MAX_TOKENS"] = value
+                os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"] = value
                 with self.assertRaises(ValueError):
                     _llm_config(_azure_env(), None)
 
     def test_shared_budget_and_mem0_specific_override(self):
-        os.environ["LLM_MAX_OUTPUT_TOKENS"] = "32768"
+        os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "32768"
         self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 32768)
-        os.environ["MEM0_LLM_MAX_TOKENS"] = "16384"
+        os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"] = "16384"
         self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 16384)
-        os.environ["MEM0_LLM_MAX_TOKENS"] = "0"
+        os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"] = "0"
         self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
-        del os.environ["MEM0_LLM_MAX_TOKENS"]
-        os.environ["LLM_MAX_OUTPUT_TOKENS"] = "0"
+        del os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"]
+        os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "0"
         self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
 
     def test_installed_mem0_llm_preserves_large_or_unset_completion_budget(self):
@@ -92,7 +92,7 @@ class Mem0ConfigTests(unittest.TestCase):
             except ImportError:
                 self.skipTest("mem0ai is not installed")
             for budget in ("32768", "0"):
-                os.environ["MEM0_LLM_MAX_TOKENS"] = budget
+                os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"] = budget
                 cfg = _llm_config(_azure_env(), None)["config"]
                 with self.subTest(budget=budget), patch("mem0.llms.openai.OpenAI") as client:
                     create = client.return_value.chat.completions.create
@@ -130,6 +130,30 @@ class Mem0ConfigTests(unittest.TestCase):
                 self.assertEqual(len(vectors[0]), dims)
                 self.assertNotIn("dimensions", create.call_args.kwargs)
 
+    def test_mem0_override_wins_over_eval_default(self):
+        os.environ.update(EVAL_LLM_MAX_OUTPUT_TOKENS="16384",
+                          MEM0_LLM_MAX_OUTPUT_TOKENS="0")
+        self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
+        del os.environ["MEM0_LLM_MAX_OUTPUT_TOKENS"]
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 16384)
+        del os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"]
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 32768)
+
+    def test_removed_legacy_budget_is_ignored(self):
+        for value in ("24576", "0", "invalid"):
+            with self.subTest(value=value), patch.dict(os.environ, {"MEM0_LLM_MAX_TOKENS": value}):
+                self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 32768)
+                with patch.dict(os.environ, {"EVAL_LLM_MAX_OUTPUT_TOKENS": "16384"}):
+                    self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 16384)
+                with patch.dict(os.environ, {"MEM0_LLM_MAX_OUTPUT_TOKENS": "0"}):
+                    self.assertIsNone(_llm_config(_azure_env(), None)["config"]["max_tokens"])
+
+    def test_removed_global_variable_and_textual_override_do_not_affect_mem0(self):
+        os.environ.update(LLM_MAX_OUTPUT_TOKENS="invalid", TEXTUAL_MEMORY_BUILDER_MAX_OUTPUT_TOKENS="0")
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 32768)
+        os.environ["EVAL_LLM_MAX_OUTPUT_TOKENS"] = "16384"
+        self.assertEqual(_llm_config(_azure_env(), None)["config"]["max_tokens"], 16384)
+
 
 class Mem0ResponseGuardTests(unittest.TestCase):
     def test_empty_output_fails_instead_of_becoming_zero_memories(self):
@@ -137,7 +161,7 @@ class Mem0ResponseGuardTests(unittest.TestCase):
             with self.subTest(value=value):
                 llm = SimpleNamespace(generate_response=Mock(return_value=value))
                 _guard_empty_llm_response(llm)
-                with self.assertRaisesRegex(RuntimeError, "MEM0_LLM_MAX_TOKENS"):
+                with self.assertRaisesRegex(RuntimeError, "MEM0_LLM_MAX_OUTPUT_TOKENS"):
                     llm.generate_response(messages=[], response_format={"type": "json_object"})
 
     def test_valid_empty_fact_list_is_still_allowed(self):
